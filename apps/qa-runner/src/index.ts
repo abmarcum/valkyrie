@@ -2,8 +2,78 @@
 
 import fs from "fs";
 import path from "path";
-import { exec } from "child_process";
+import { execFile, spawn } from "child_process";
 import { RunTree } from "langsmith";
+
+// Security validation helpers
+export function isValidProjectId(id: unknown): id is string {
+  return typeof id === "string" && /^[a-zA-Z0-9_-]{1,128}$/.test(id);
+}
+
+export function resolveSafePath(baseDir: string, ...segments: string[]): string | null {
+  for (const seg of segments) {
+    if (typeof seg !== "string" || seg.includes("\0")) {
+      return null;
+    }
+  }
+  const resolvedBase = path.resolve(baseDir);
+  const resolvedTarget = path.resolve(resolvedBase, ...segments);
+  if (!resolvedTarget.startsWith(resolvedBase + path.sep)) {
+    return null;
+  }
+  return resolvedTarget;
+}
+
+const SENSITIVE_ENV_KEYS = [
+  "GEMINI_API_KEY",
+  "GOOGLE_API_KEY",
+  "ANTHROPIC_API_KEY",
+  "OPENAI_API_KEY",
+  "COHERE_API_KEY",
+  "GITHUB_TOKEN",
+  "GITHUB_APP_ID",
+  "GITHUB_APP_PRIVATE_KEY",
+  "DATABASE_URL",
+  "ORCHESTRATOR_INTERNAL_SECRET",
+  "LANGCHAIN_API_KEY",
+  "JWT_SECRET",
+  "AWS_SECRET_ACCESS_KEY",
+  "AWS_SESSION_TOKEN"
+];
+
+export function buildSafeSandboxEnv(sandboxDir: string): NodeJS.ProcessEnv {
+  const safeEnv: NodeJS.ProcessEnv = { ...process.env };
+  for (const key of SENSITIVE_ENV_KEYS) {
+    delete safeEnv[key];
+  }
+  safeEnv.PYTHONPATH = sandboxDir;
+  return safeEnv;
+}
+
+// Cached CLI binary checks to avoid repeated subprocess spawns
+let cachedHasUv: boolean | null = null;
+let cachedPythonBinary: string | null = null;
+
+export function checkCommandAvailable(cmd: string): Promise<boolean> {
+  return new Promise((resolve) => {
+    execFile("which", [cmd], { timeout: 5000 }, (err) => resolve(!err));
+  });
+}
+
+export async function detectUv(): Promise<boolean> {
+  if (cachedHasUv === null) {
+    cachedHasUv = await checkCommandAvailable("uv");
+  }
+  return cachedHasUv;
+}
+
+export async function detectPythonBinary(): Promise<string> {
+  if (cachedPythonBinary === null) {
+    const hasPython3 = await checkCommandAvailable("python3");
+    cachedPythonBinary = hasPython3 ? "python3" : "python";
+  }
+  return cachedPythonBinary;
+}
 
 // Manual .env parser to avoid external dependency issues
 export function loadDotenv(filePath: string) {
@@ -39,7 +109,11 @@ export const orchestratorUrl = process.env.ORCHESTRATOR_URL || "http://localhost
 
 // Helper to post JSON report
 export async function sendReport(projId: string, passed: boolean, logs: string[], errors: string[]) {
-  const url = `${orchestratorUrl}/api/projects/${projId}/qa-report`;
+  if (!isValidProjectId(projId)) {
+    console.error(`[Error] Refusing to send report for invalid projectId: ${projId}`);
+    return;
+  }
+  const url = `${orchestratorUrl}/api/projects/${encodeURIComponent(projId)}/qa-report`;
   const internalSecret = process.env.ORCHESTRATOR_INTERNAL_SECRET || "valkyrie_internal_daemon_secret";
 
   try {
@@ -50,6 +124,7 @@ export async function sendReport(projId: string, passed: boolean, logs: string[]
         "x-valkyrie-qa-key": internalSecret
       },
       body: JSON.stringify({ passed, logs, errors }),
+      signal: AbortSignal.timeout(15000),
       redirect: "follow"
     });
 
@@ -63,7 +138,10 @@ export async function sendReport(projId: string, passed: boolean, logs: string[]
 
 // Download files from orchestrator REST endpoint
 export async function downloadWorkspaceFiles(projId: string = projectId): Promise<Array<{ name: string; content: string }>> {
-  const url = `${orchestratorUrl}/api/projects/${projId}/files`;
+  if (!isValidProjectId(projId)) {
+    throw new Error(`Invalid project ID format: ${projId}`);
+  }
+  const url = `${orchestratorUrl}/api/projects/${encodeURIComponent(projId)}/files`;
   const internalSecret = process.env.ORCHESTRATOR_INTERNAL_SECRET || "valkyrie_internal_daemon_secret";
 
   try {
@@ -71,6 +149,7 @@ export async function downloadWorkspaceFiles(projId: string = projectId): Promis
       headers: {
         "x-valkyrie-qa-key": internalSecret
       },
+      signal: AbortSignal.timeout(30000),
       redirect: "follow"
     });
 
@@ -232,9 +311,12 @@ export function validateTestScriptSafety(code: string): { safe: boolean; reason?
 
   const unsafePatterns = [
     { pattern: /child_process/i, reason: "Forbidden child_process module execution" },
-    { pattern: /os\s*\.\s*system\b/i, reason: "Forbidden OS system command execution" },
+    { pattern: /\b(execSync|spawnSync|execFileSync)\b/, reason: "Forbidden synchronous process execution" },
+    { pattern: /os\s*\.\s*(system|popen|exec\w*|spawn\w*)\b/i, reason: "Forbidden OS process execution" },
     { pattern: /subprocess/i, reason: "Forbidden Python subprocess module" },
-    { pattern: /\b(curl|wget|nc|netcat|nmap|bash|zsh)\b/i, reason: "Forbidden shell utility reference" },
+    { pattern: /pty\s*\.\s*spawn\b/i, reason: "Forbidden PTY process spawn" },
+    { pattern: /shutil\s*\.\s*rmtree\b/i, reason: "Forbidden recursive directory deletion" },
+    { pattern: /\b(curl|wget|nc|netcat|nmap|bash|zsh)\b|\/bin\/sh\b/i, reason: "Forbidden shell utility reference" },
     { pattern: /https?:\/\/(?!(127\.0\.0\.1|localhost))/i, reason: "Forbidden external network endpoint" },
     { pattern: /rm\s+-rf/i, reason: "Forbidden destructive file deletion command" }
   ];
@@ -248,14 +330,14 @@ export function validateTestScriptSafety(code: string): { safe: boolean; reason?
   return { safe: true };
 }
 
-// Universal Dependency Resolution across all supported languages
+// Universal Dependency Resolution across all supported languages (no shell interpolation, secrets stripped)
 export function resolveSandboxDependencies(sandboxDir: string, mainFilename: string = ""): Promise<void> {
   return new Promise((resolve) => {
     try {
       const dirFiles = fs.existsSync(sandboxDir) ? fs.readdirSync(sandboxDir) : [];
       const hasGoMod = fs.existsSync(path.join(sandboxDir, "go.mod"));
       const hasGoFiles = hasGoMod || mainFilename.endsWith(".go") || dirFiles.some(f => f.endsWith(".go"));
-      
+
       const hasPackageJson = fs.existsSync(path.join(sandboxDir, "package.json"));
       const hasNodeModules = fs.existsSync(path.join(sandboxDir, "node_modules"));
 
@@ -264,30 +346,44 @@ export function resolveSandboxDependencies(sandboxDir: string, mainFilename: str
       const hasCsproj = dirFiles.some(f => f.endsWith(".csproj"));
       const hasCmake = fs.existsSync(path.join(sandboxDir, "CMakeLists.txt"));
 
-      let depCmd = "";
+      let bin = "";
+      let cmdArgs: string[] = [];
 
       if (hasGoFiles) {
-        depCmd = "go mod tidy || true";
+        bin = "go";
+        cmdArgs = ["mod", "tidy"];
       } else if (hasPackageJson && !hasNodeModules) {
-        depCmd = "npm install --no-audit --no-fund || true";
+        // --ignore-scripts prevents arbitrary postinstall code execution from untrusted package.json
+        bin = "npm";
+        cmdArgs = ["install", "--no-audit", "--no-fund", "--ignore-scripts"];
       } else if (hasRequirements) {
-        depCmd = "pip install -r requirements.txt || true";
+        bin = "pip";
+        cmdArgs = ["install", "-r", "requirements.txt"];
       } else if (hasPom) {
-        depCmd = "mvn dependency:resolve || true";
+        bin = "mvn";
+        cmdArgs = ["dependency:resolve"];
       } else if (hasCsproj) {
-        depCmd = "dotnet restore || true";
+        bin = "dotnet";
+        cmdArgs = ["restore"];
       } else if (hasCmake) {
-        depCmd = "cmake -B build || true";
+        bin = "cmake";
+        cmdArgs = ["-B", "build"];
       }
 
-      if (!depCmd) {
+      if (!bin) {
         return resolve();
       }
 
-      console.log(`[QA Runner] Resolving sandbox dependencies using command: ${depCmd}`);
-      exec(depCmd, { cwd: sandboxDir, timeout: 30000 }, (err) => {
+      const displayCmd = `${bin} ${cmdArgs.join(" ")}`;
+      console.log(`[QA Runner] Resolving sandbox dependencies using command: ${displayCmd}`);
+      execFile(bin, cmdArgs, {
+        cwd: sandboxDir,
+        timeout: 30000,
+        maxBuffer: 10 * 1024 * 1024,
+        env: buildSafeSandboxEnv(sandboxDir)
+      }, (err) => {
         if (err) {
-          console.warn(`[QA Runner] Dependency resolution warning (${depCmd}): ${err.message}`);
+          console.warn(`[QA Runner] Dependency resolution warning (${displayCmd}): ${err.message}`);
         } else {
           console.log(`[QA Runner] Sandbox dependencies resolved successfully.`);
         }
@@ -303,45 +399,60 @@ export function resolveSandboxDependencies(sandboxDir: string, mainFilename: str
 // Verify that the application can start up and run without crashing
 export function verifyApplicationStartup(sandboxDir: string, mainFilename: string, hasUv: boolean): Promise<{ success: boolean, logs: string[], errorMsg: string }> {
   return new Promise(async (resolve) => {
+    const safeMainPath = resolveSafePath(sandboxDir, mainFilename);
+    if (!safeMainPath) {
+      return resolve({
+        success: false,
+        logs: [],
+        errorMsg: `Rejected unsafe entrypoint path: ${mainFilename}`
+      });
+    }
+
     await resolveSandboxDependencies(sandboxDir, mainFilename);
 
-    let command = "";
+    let bin = "";
+    let cmdArgs: string[] = [];
+
     if (mainFilename.endsWith(".go") || fs.existsSync(path.join(sandboxDir, "go.mod"))) {
-      command = `go run . || go build -v ./...`;
+      bin = "go";
+      cmdArgs = ["run", "."];
     } else if (mainFilename.endsWith(".java") || fs.existsSync(path.join(sandboxDir, "pom.xml"))) {
-      command = `mvn compile || javac *.java`;
+      bin = fs.existsSync(path.join(sandboxDir, "pom.xml")) ? "mvn" : "javac";
+      cmdArgs = bin === "mvn" ? ["compile"] : [safeMainPath];
     } else if (mainFilename.endsWith(".cpp") || fs.existsSync(path.join(sandboxDir, "CMakeLists.txt"))) {
-      command = `cmake --build build || g++ -std=c++17 *.cpp -o app`;
-    } else if (mainFilename.endsWith(".cs") || fs.existsSync(sandboxDir) && fs.readdirSync(sandboxDir).some(f => f.endsWith(".csproj"))) {
-      command = `dotnet build`;
+      if (fs.existsSync(path.join(sandboxDir, "CMakeLists.txt"))) {
+        bin = "cmake";
+        cmdArgs = ["--build", "build"];
+      } else {
+        bin = "g++";
+        cmdArgs = ["-std=c++17", safeMainPath, "-o", path.join(sandboxDir, "app")];
+      }
+    } else if (mainFilename.endsWith(".cs") || (fs.existsSync(sandboxDir) && fs.readdirSync(sandboxDir).some(f => f.endsWith(".csproj")))) {
+      bin = "dotnet";
+      cmdArgs = ["build"];
     } else if (mainFilename.endsWith(".js") || mainFilename.endsWith(".ts")) {
-      command = `node "${path.join(sandboxDir, mainFilename)}"`;
+      bin = "node";
+      cmdArgs = [safeMainPath];
     } else {
       if (hasUv) {
         const hasReq = fs.existsSync(path.join(sandboxDir, "requirements.txt"));
-        if (hasReq) {
-          command = `uv run --no-project --with-requirements requirements.txt python "${path.join(sandboxDir, mainFilename)}"`;
-        } else {
-          command = `uv run --no-project python "${path.join(sandboxDir, mainFilename)}"`;
-        }
+        bin = "uv";
+        cmdArgs = hasReq
+          ? ["run", "--no-project", "--with-requirements", "requirements.txt", "python", safeMainPath]
+          : ["run", "--no-project", "python", safeMainPath];
       } else {
-        const hasPython3 = await new Promise<boolean>((resolve) => {
-          exec("command -v python3", (err) => resolve(!err));
-        });
-        const binary = hasPython3 ? "python3" : "python";
-        command = `${binary} "${path.join(sandboxDir, mainFilename)}"`;
+        bin = await detectPythonBinary();
+        cmdArgs = [safeMainPath];
       }
     }
 
-    console.log(`[QA Runner] Startup test command: ${command}`);
-    const proc = exec(command, {
+    console.log(`[QA Runner] Startup test command: ${bin} ${cmdArgs.join(" ")}`);
+    const proc = spawn(bin, cmdArgs, {
       cwd: sandboxDir,
-      env: {
-        ...process.env,
-        PYTHONPATH: sandboxDir
-      }
+      shell: false,
+      env: buildSafeSandboxEnv(sandboxDir)
     });
-    
+
     let stdoutData = "";
     let stderrData = "";
     let exited = false;
@@ -386,16 +497,19 @@ export function verifyApplicationStartup(sandboxDir: string, mainFilename: strin
   });
 }
 
-let fixAttempts = 0;
+const fixAttemptsByProject = new Map<string, number>();
 const MAX_FIX_ATTEMPTS = 8;
+const TERMINAL_STATUSES = new Set(["FAILED", "CANCELLED", "ACTIVE", "SUCCESS"]);
 
 // Fetch current project status from the orchestrator
 export async function fetchProjectStatus(projId: string = projectId): Promise<string> {
-  const url = `${orchestratorUrl}/api/projects/${projId}/status`;
+  if (!isValidProjectId(projId)) return "";
+  const url = `${orchestratorUrl}/api/projects/${encodeURIComponent(projId)}/status`;
   const internalSecret = process.env.ORCHESTRATOR_INTERNAL_SECRET || "valkyrie_internal_daemon_secret";
   try {
     const res = await fetch(url, {
       headers: { "x-valkyrie-qa-key": internalSecret },
+      signal: AbortSignal.timeout(15000),
       redirect: "follow"
     });
     if (res.ok) {
@@ -406,14 +520,23 @@ export async function fetchProjectStatus(projId: string = projectId): Promise<st
   return "";
 }
 
-// Poll status helper
-export function pollForStatus(expectedStatus: string, projId: string = projectId): Promise<void> {
+// Poll status helper with terminal-state and timeout safeguards
+export function pollForStatus(expectedStatus: string, projId: string = projectId, maxWaitMs: number = 600000): Promise<boolean> {
   return new Promise((resolve) => {
+    const startTime = Date.now();
     const interval = setInterval(async () => {
       const status = await fetchProjectStatus(projId);
       if (status === expectedStatus) {
         clearInterval(interval);
-        resolve();
+        resolve(true);
+      } else if (status && TERMINAL_STATUSES.has(status) && status !== expectedStatus) {
+        console.log(`[QA Runner] Project ${projId} reached terminal status '${status}'. Stopping poll.`);
+        clearInterval(interval);
+        resolve(false);
+      } else if (Date.now() - startTime >= maxWaitMs) {
+        console.warn(`[QA Runner] Timed out waiting for project ${projId} to reach status '${expectedStatus}'.`);
+        clearInterval(interval);
+        resolve(false);
       } else {
         console.log(`[QA Runner] Current project status: ${status}. Waiting for Developer Agent fixes...`);
       }
@@ -424,6 +547,10 @@ export function pollForStatus(expectedStatus: string, projId: string = projectId
 // Run the QA verification process
 async function executeQA(targetProjectId?: string) {
   const currentProjId = targetProjectId || explicitProjectId || "proj-1";
+  if (!isValidProjectId(currentProjId)) {
+    console.error(`[QA Runner] Rejected invalid project ID: ${currentProjId}`);
+    return;
+  }
   try {
     console.log(`\n[1/3] Downloading generated codebase files for project '${currentProjId}'...`);
     let files = await downloadWorkspaceFiles(currentProjId);
@@ -433,7 +560,6 @@ async function executeQA(targetProjectId?: string) {
     const isCpp = files.some(f => f.name.endsWith(".cpp") || f.name === "CMakeLists.txt");
     const isCsharp = files.some(f => f.name.endsWith(".cs") || f.name === "App.csproj");
     const isPython = files.some(f => f.name.endsWith(".py") || f.name === "requirements.txt");
-    const isNode = files.some(f => f.name.endsWith(".js") || f.name.endsWith(".ts") || f.name === "package.json");
 
     const findTestFile = (fileList: Array<{ name: string; content: string }>) => {
       return fileList.find(f => {
@@ -460,7 +586,8 @@ async function executeQA(targetProjectId?: string) {
         
         if (currentStatus === "SUCCESS" || currentStatus === "FAILED" || currentStatus === "CANCELLED") {
           console.log(`[QA Runner] Pipeline execution ended with status: ${currentStatus} without generating a test plan.`);
-          sendReport(currentProjId, true, ["No test scripts found. Pipeline ended."], []);
+          await sendReport(currentProjId, true, ["No test scripts found. Pipeline ended."], []);
+          fixAttemptsByProject.delete(currentProjId);
           return;
         }
 
@@ -484,19 +611,30 @@ async function executeQA(targetProjectId?: string) {
       console.log(`[QA Runner] Test plan/script found: ${testFile.name}. Proceeding to local testing sandbox...`);
     }
 
-    // Prepare local sandbox folder
-    const sandboxDir = path.join(__dirname, "../sandbox", currentProjId);
+    // Prepare local sandbox folder safely
+    const sandboxRoot = path.resolve(__dirname, "../sandbox");
+    const sandboxDir = resolveSafePath(sandboxRoot, currentProjId);
+    if (!sandboxDir) {
+      throw new Error(`Invalid sandbox path for project ${currentProjId}`);
+    }
     fs.mkdirSync(sandboxDir, { recursive: true });
     try {
       const existingEntries = fs.readdirSync(sandboxDir);
       for (const entry of existingEntries) {
-        fs.rmSync(path.join(sandboxDir, entry), { recursive: true, force: true });
+        const entryPath = resolveSafePath(sandboxDir, entry);
+        if (entryPath) {
+          fs.rmSync(entryPath, { recursive: true, force: true });
+        }
       }
     } catch (e) { }
 
     console.log(`[2/3] Writing files to local sandbox: ${sandboxDir}`);
     files.forEach(file => {
-      const filePath = path.join(sandboxDir, file.name);
+      const filePath = resolveSafePath(sandboxDir, file.name);
+      if (!filePath) {
+        console.warn(`[QA Runner] Skipping unsafe file path from workspace: ${file.name}`);
+        return;
+      }
       fs.mkdirSync(path.dirname(filePath), { recursive: true });
       fs.writeFileSync(filePath, file.content);
       console.log(`  -> Wrote ${file.name}`);
@@ -508,26 +646,31 @@ async function executeQA(targetProjectId?: string) {
       return n === "main.go" || n === "main.py" || n === "main.js" || n === "index.js" || n === "src/main.cpp" || n === "program.cs" || n.endsWith("application.java");
     });
     if (mainFile) {
-      const hasUv = await new Promise<boolean>((resolve) => {
-        exec("command -v uv", (err) => resolve(!err));
-      });
+      const hasUv = await detectUv();
       const startupResult = await verifyApplicationStartup(sandboxDir, mainFile.name, hasUv);
       if (!startupResult.success) {
         console.error(`\n❌ QA Runner: Application failed to start/compile!`);
         console.error(startupResult.errorMsg);
         
-        sendReport(currentProjId, false, startupResult.logs, [startupResult.errorMsg]);
+        await sendReport(currentProjId, false, startupResult.logs, [startupResult.errorMsg]);
         
-        if (fixAttempts >= MAX_FIX_ATTEMPTS) {
+        const currentAttempts = fixAttemptsByProject.get(currentProjId) || 0;
+        if (currentAttempts >= MAX_FIX_ATTEMPTS) {
           console.error(`\n❌ QA Runner: Exceeded maximum fix attempts (${MAX_FIX_ATTEMPTS}). Halting self-healing loop.`);
+          fixAttemptsByProject.delete(currentProjId);
           return;
         }
 
-        fixAttempts++;
-        console.log(`[QA Runner] (Attempt ${fixAttempts}/${MAX_FIX_ATTEMPTS}) Waiting for Developer Agent to analyze logs and apply fixes...`);
-        await pollForStatus("QA_LOOP", currentProjId);
+        const nextAttempt = currentAttempts + 1;
+        fixAttemptsByProject.set(currentProjId, nextAttempt);
+        console.log(`[QA Runner] (Attempt ${nextAttempt}/${MAX_FIX_ATTEMPTS}) Waiting for Developer Agent to analyze logs and apply fixes...`);
+        const resumed = await pollForStatus("QA_LOOP", currentProjId);
+        if (!resumed) {
+          fixAttemptsByProject.delete(currentProjId);
+          return;
+        }
         console.log(`[QA Runner] Developer Agent has applied fixes! Re-triggering QA test suite run...`);
-        executeQA(currentProjId);
+        await executeQA(currentProjId);
         return;
       }
       console.log(`\n[QA Runner] Application startup verified successfully. Proceeding to AI QA Agent assertions testing...\n`);
@@ -537,6 +680,11 @@ async function executeQA(targetProjectId?: string) {
 
     console.log(`[3/3] Locating and executing test script assertions...`);
 
+    const testFilePath = resolveSafePath(sandboxDir, testFile.name);
+    if (!testFilePath) {
+      throw new Error(`Rejected unsafe test file path: ${testFile.name}`);
+    }
+
     const ext = testFile.name.endsWith(".go") ? "go" : testFile.name.endsWith(".java") ? "java" : testFile.name.endsWith(".cpp") ? "cpp" : testFile.name.endsWith(".cs") ? "cs" : testFile.name.endsWith(".js") ? "js" : "py";
     const aiTestContent = await generateAIAssertions(files, testFile.name, ext, currentProjId);
     if (aiTestContent) {
@@ -544,48 +692,47 @@ async function executeQA(targetProjectId?: string) {
       if (!safetyCheck.safe) {
         console.warn(`[QA Agent] Restricted pattern detected in AI assertions (${safetyCheck.reason}). Rejecting unsafe test script to preserve environment isolation.`);
       } else {
-        const testFilePath = path.join(sandboxDir, testFile.name);
         fs.writeFileSync(testFilePath, aiTestContent);
         console.log(`[QA Agent] Overwrote mock runner with AI assertions inside: ${testFile.name}`);
       }
     }
 
-    let command = "";
+    let testBin = "";
+    let testArgs: string[] = [];
     if (isGo || testFile.name.endsWith(".go")) {
-      command = `go test -v ./...`;
+      testBin = "go";
+      testArgs = ["test", "-v", "./..."];
     } else if (isJava || testFile.name.endsWith(".java")) {
-      command = `mvn test`;
+      testBin = "mvn";
+      testArgs = ["test"];
     } else if (isCpp || testFile.name.endsWith(".cpp")) {
-      command = `cmake -B build && cmake --build build`;
+      testBin = "cmake";
+      testArgs = ["--build", "build"];
     } else if (isCsharp || testFile.name.endsWith(".cs")) {
-      command = `dotnet test`;
+      testBin = "dotnet";
+      testArgs = ["test"];
     } else if (testFile.name.endsWith(".js") || testFile.name.endsWith(".ts")) {
-      command = `node "${path.join(sandboxDir, testFile.name)}"`;
+      testBin = "node";
+      testArgs = [testFilePath];
     } else {
-      const hasUv = await new Promise<boolean>((resolve) => {
-        exec("command -v uv", (err) => resolve(!err));
-      });
+      const hasUv = await detectUv();
       if (hasUv) {
         const hasReq = fs.existsSync(path.join(sandboxDir, "requirements.txt"));
-        if (hasReq) {
-          command = `uv run --no-project --with-requirements requirements.txt python "${path.join(sandboxDir, testFile.name)}"`;
-        } else {
-          command = `uv run --no-project python "${path.join(sandboxDir, testFile.name)}"`;
-        }
+        testBin = "uv";
+        testArgs = hasReq
+          ? ["run", "--no-project", "--with-requirements", "requirements.txt", "python", testFilePath]
+          : ["run", "--no-project", "python", testFilePath];
       } else {
-        const hasPython3 = await new Promise<boolean>((resolve) => {
-          exec("command -v python3", (err) => resolve(!err));
-        });
-        const binary = hasPython3 ? "python3" : "python";
-        command = `${binary} "${path.join(sandboxDir, testFile.name)}"`;
+        testBin = await detectPythonBinary();
+        testArgs = [testFilePath];
       }
     }
 
-    console.log(`Executing QA command: ${command}`);
+    const commandDisplay = `${testBin} ${testArgs.join(" ")}`;
+    console.log(`Executing QA command: ${commandDisplay}`);
 
     let child: any = null;
     let isRestarting = false;
-    const testFilePath = path.join(sandboxDir, testFile.name);
 
     const fileWatcher = fs.watch(testFilePath, (eventType) => {
       if (eventType === "change" && !isRestarting) {
@@ -598,76 +745,80 @@ async function executeQA(targetProjectId?: string) {
         }
         fileWatcher.close();
         setTimeout(() => {
-          executeQA(currentProjId);
+          void executeQA(currentProjId);
         }, 1000);
       }
     });
 
-    const safeEnv = { ...process.env };
-    delete safeEnv.GEMINI_API_KEY;
-    delete safeEnv.GOOGLE_API_KEY;
-    delete safeEnv.ANTHROPIC_API_KEY;
-    delete safeEnv.OPENAI_API_KEY;
-    delete safeEnv.GITHUB_TOKEN;
-    delete safeEnv.DATABASE_URL;
-
-    child = exec(command, {
-      cwd: sandboxDir,
-      timeout: 15000,
-      maxBuffer: 10 * 1024 * 1024,
-      env: {
-        ...safeEnv,
-        PYTHONPATH: sandboxDir
-      }
-    }, async (error, stdout, stderr) => {
-      if (isRestarting) {
-        return;
-      }
-      fileWatcher.close();
-
-      const logs = stdout.split("\n").filter(Boolean);
-      const errors = stderr.split("\n").filter(Boolean);
-
-      // Save stdout/stderr logs locally to the generated project directory for review and commit
-      try {
-        const genLogDir = path.join(__dirname, "../../../generated", currentProjId);
-        if (fs.existsSync(genLogDir)) {
-          const logContent = `========================================\n Valkyrie QA Runner Execution Log\n Project: ${currentProjId}\n Timestamp: ${new Date().toISOString()}\n Attempt: ${fixAttempts}\n Command: ${command}\n Status: ${error ? "FAILED" : "PASSED"}\n========================================\n\n[STDOUT]\n${stdout}\n\n[STDERR]\n${stderr || (error ? error.message : "")}\n`;
-          fs.writeFileSync(path.join(genLogDir, "qa_runner.log"), logContent, "utf-8");
-          console.log(`[QA Agent] QA Execution logs successfully saved to: generated/${currentProjId}/qa_runner.log`);
-        }
-      } catch (logErr: any) {
-        console.error("[QA Agent] Failed to write local log file:", logErr.message);
-      }
-
-      const isTestFailure = Boolean(error) ||
-        /^FAIL\s/m.test(stdout) ||
-        /^FAIL\t/m.test(stdout) ||
-        /--- FAIL:/m.test(stdout) ||
-        /\bFAIL\b/m.test(stdout);
-
-      if (isTestFailure) {
-        console.error(`\n❌ QA Suite Failure reported!`);
-        console.error(stderr || stdout || (error ? error.message : "Test suite assertions failed"));
-        if (error) errors.push(error.message);
-        sendReport(currentProjId, false, logs, errors.length > 0 ? errors : [stdout]);
-
-        if (fixAttempts >= MAX_FIX_ATTEMPTS) {
-          console.error(`\n❌ QA Runner: Exceeded maximum fix attempts (${MAX_FIX_ATTEMPTS}). Halting self-healing loop.`);
+    await new Promise<void>((resolveRun) => {
+      child = execFile(testBin, testArgs, {
+        cwd: sandboxDir,
+        timeout: 15000,
+        maxBuffer: 10 * 1024 * 1024,
+        env: buildSafeSandboxEnv(sandboxDir)
+      }, async (error, stdout, stderr) => {
+        if (isRestarting) {
+          resolveRun();
           return;
         }
+        fileWatcher.close();
 
-        fixAttempts++;
-        console.log(`[QA Runner] (Attempt ${fixAttempts}/${MAX_FIX_ATTEMPTS}) Waiting for Developer Agent to analyze logs and apply fixes...`);
-        await pollForStatus("QA_LOOP", currentProjId);
-        console.log(`[QA Runner] Developer Agent has applied fixes! Re-triggering QA test suite run...`);
-        // Recurse to run the updated codebase
-        executeQA(currentProjId);
-      } else {
-        console.log(`\n✅ QA Suite Success! All assertions verified for project ${currentProjId}.`);
-        console.log(stdout);
-        sendReport(currentProjId, true, logs, errors);
-      }
+        const logs = stdout.split("\n").filter(Boolean);
+        const errors = stderr.split("\n").filter(Boolean);
+        const currentAttempts = fixAttemptsByProject.get(currentProjId) || 0;
+
+        // Save stdout/stderr logs locally to the generated project directory for review and commit
+        try {
+          const genRoot = path.resolve(__dirname, "../../../generated");
+          const genLogDir = resolveSafePath(genRoot, currentProjId);
+          if (genLogDir && fs.existsSync(genLogDir)) {
+            const logContent = `========================================\n Valkyrie QA Runner Execution Log\n Project: ${currentProjId}\n Timestamp: ${new Date().toISOString()}\n Attempt: ${currentAttempts}\n Command: ${commandDisplay}\n Status: ${error ? "FAILED" : "PASSED"}\n========================================\n\n[STDOUT]\n${stdout}\n\n[STDERR]\n${stderr || (error ? error.message : "")}\n`;
+            fs.writeFileSync(path.join(genLogDir, "qa_runner.log"), logContent, "utf-8");
+            console.log(`[QA Agent] QA Execution logs successfully saved to: generated/${currentProjId}/qa_runner.log`);
+          }
+        } catch (logErr: any) {
+          console.error("[QA Agent] Failed to write local log file:", logErr.message);
+        }
+
+        const isTestFailure = Boolean(error) ||
+          /^FAIL\s/m.test(stdout) ||
+          /^FAIL\t/m.test(stdout) ||
+          /--- FAIL:/m.test(stdout) ||
+          /\bFAIL\b/m.test(stdout);
+
+        if (isTestFailure) {
+          console.error(`\n❌ QA Suite Failure reported!`);
+          console.error(stderr || stdout || (error ? error.message : "Test suite assertions failed"));
+          if (error) errors.push(error.message);
+          await sendReport(currentProjId, false, logs, errors.length > 0 ? errors : [stdout]);
+
+          if (currentAttempts >= MAX_FIX_ATTEMPTS) {
+            console.error(`\n❌ QA Runner: Exceeded maximum fix attempts (${MAX_FIX_ATTEMPTS}). Halting self-healing loop.`);
+            fixAttemptsByProject.delete(currentProjId);
+            resolveRun();
+            return;
+          }
+
+          const nextAttempt = currentAttempts + 1;
+          fixAttemptsByProject.set(currentProjId, nextAttempt);
+          console.log(`[QA Runner] (Attempt ${nextAttempt}/${MAX_FIX_ATTEMPTS}) Waiting for Developer Agent to analyze logs and apply fixes...`);
+          const resumed = await pollForStatus("QA_LOOP", currentProjId);
+          if (!resumed) {
+            fixAttemptsByProject.delete(currentProjId);
+            resolveRun();
+            return;
+          }
+          console.log(`[QA Runner] Developer Agent has applied fixes! Re-triggering QA test suite run...`);
+          await executeQA(currentProjId);
+          resolveRun();
+        } else {
+          console.log(`\n✅ QA Suite Success! All assertions verified for project ${currentProjId}.`);
+          console.log(stdout);
+          fixAttemptsByProject.delete(currentProjId);
+          await sendReport(currentProjId, true, logs, errors);
+          resolveRun();
+        }
+      });
     });
 
   } catch (err: any) {
@@ -693,7 +844,8 @@ async function startGlobalQaDaemon() {
       const response = await fetch(url, {
         headers: {
           "x-valkyrie-qa-key": internalSecret
-        }
+        },
+        signal: AbortSignal.timeout(15000)
       });
       if (response.ok) {
         const pendingProjects = await response.json() as any[];
