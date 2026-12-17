@@ -174,7 +174,7 @@ export async function runToolUsingAgentLoop(options: AgentLoopOptions): Promise<
           response.toolCalls.map(async (tc) => {
             const targetHint = tc.input?.path || tc.input?.check || "";
             await addLog(agentName, `[Tool ${turn}/${maxTurns}] ${tc.name}(${targetHint})`, "info");
-            const execRes = await executeSandboxTool(projectDir, language, tc.name, tc.input);
+            const execRes = await executeSandboxTool(projectDir, language, tc.name, tc.input, agentName);
             return {
               toolCallId: tc.id,
               name: tc.name,
@@ -196,7 +196,7 @@ export async function runToolUsingAgentLoop(options: AgentLoopOptions): Promise<
             "info"
           );
 
-          const execRes = await executeSandboxTool(projectDir, language, tc.name, tc.input);
+          const execRes = await executeSandboxTool(projectDir, language, tc.name, tc.input, agentName);
           if (execRes.modifiedFile) {
             modifiedFiles.add(execRes.modifiedFile);
           }

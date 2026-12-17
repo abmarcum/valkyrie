@@ -9,6 +9,46 @@ export interface ProviderConfig {
   anthropicApiKey?: string;
   openaiApiKey?: string;
   ollamaIp?: string;
+  fallbackProviders?: string[];
+}
+
+const DEFAULT_FALLBACK_MODELS: Record<string, string> = {
+  google: "gemini-2.5-flash",
+  anthropic: "claude-3-5-sonnet-20241022",
+  openai: "gpt-4o",
+  ollama: "qwen3-coder:latest"
+};
+
+/**
+ * Resolves the ordered provider failover chain: starts with the active provider/model,
+ * followed by any configured fallback providers that have credentials available.
+ */
+export function resolveFailoverChain(
+  config: ProviderConfig
+): Array<{ provider: string; model: string }> {
+  const primaryProvider = (config.provider || "google").toLowerCase();
+  const chain: Array<{ provider: string; model: string }> = [
+    { provider: primaryProvider, model: config.model }
+  ];
+  const seen = new Set<string>([primaryProvider]);
+
+  const candidates = Array.isArray(config.fallbackProviders) ? config.fallbackProviders : [];
+  for (const raw of candidates) {
+    const prov = String(raw || "").toLowerCase().trim();
+    if (!prov || seen.has(prov)) continue;
+
+    const hasCreds =
+      (prov === "google" && Boolean(config.googleApiKey || process.env.GEMINI_API_KEY)) ||
+      (prov === "anthropic" && Boolean(config.anthropicApiKey || process.env.ANTHROPIC_API_KEY)) ||
+      (prov === "openai" && Boolean(config.openaiApiKey || process.env.OPENAI_API_KEY)) ||
+      (prov === "ollama" && Boolean(config.ollamaIp || process.env.OLLAMA_IP || process.env.OLLAMA_HOST));
+
+    if (hasCreds && DEFAULT_FALLBACK_MODELS[prov]) {
+      seen.add(prov);
+      chain.push({ provider: prov, model: DEFAULT_FALLBACK_MODELS[prov] });
+    }
+  }
+  return chain;
 }
 
 export interface ToolDefinition {
@@ -103,10 +143,49 @@ export function selectModelForTier(
 }
 
 /**
- * Invokes the configured LLM provider with native tool calling and prompt caching support.
- * Used by the Phase 3 tool-using Developer/Security/QA repair agent loop.
+ * Invokes the configured LLM provider with native tool calling, prompt caching,
+ * and automatic cross-provider failover if the primary provider suffers a rate limit or outage.
  */
 export async function callLlmWithTools(params: {
+  config: ProviderConfig;
+  systemPrompt: string;
+  cacheablePrefix?: string;
+  messages: AgentToolTurnMessage[];
+  tools: ToolDefinition[];
+  temperature?: number;
+  maxTokens?: number;
+  validateOllamaUrl: (url: string) => boolean;
+}): Promise<LlmToolCallResponse> {
+  const chain = resolveFailoverChain(params.config);
+  let lastError: unknown = null;
+
+  for (let i = 0; i < chain.length; i++) {
+    const candidate = chain[i];
+    try {
+      return await callSingleProviderWithTools({
+        ...params,
+        config: {
+          ...params.config,
+          provider: candidate.provider,
+          model: candidate.model
+        }
+      });
+    } catch (err) {
+      lastError = err;
+      if (i < chain.length - 1) {
+        console.warn(
+          `[LlmFailover] Provider '${candidate.provider}' (${candidate.model}) failed: ${
+            err instanceof Error ? err.message : String(err)
+          }. Failing over to '${chain[i + 1].provider}' (${chain[i + 1].model}).`
+        );
+      }
+    }
+  }
+
+  throw lastError instanceof Error ? lastError : new Error("All configured LLM providers failed.");
+}
+
+async function callSingleProviderWithTools(params: {
   config: ProviderConfig;
   systemPrompt: string;
   cacheablePrefix?: string;
