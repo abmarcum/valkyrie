@@ -5,6 +5,8 @@ import { useParams, useRouter } from "next/navigation";
 import { ORCHESTRATOR_URL } from "@/lib/config";
 import { getUserSession, sanitizeExternalUrl, sanitizeMarkdownHref, type UserSession } from "@/lib/auth";
 import { useToast, ToastStack, ConfirmDialog } from "@/components/AppleFeedback";
+import { DiffViewer, type FileDiffRecord } from "@/components/DiffViewer";
+import { VerificationScorecard, type VerificationScorecardData } from "@/components/VerificationScorecard";
 
 interface LogMessage {
   timestamp: string;
@@ -33,6 +35,8 @@ interface ProjectData {
   cloud: string;
   projectScope?: "small" | "medium" | "large";
   vcsRepoUrl: string | null;
+  prUrl?: string | null;
+  budgetUsd?: number | null;
   createdAt: string;
   status: string;
   costInfo?: {
@@ -44,6 +48,13 @@ interface ProjectData {
     moduleName: string;
     sharedContracts: string;
     waves: ContractWaveFile[][];
+  } | null;
+  verificationReport?: VerificationScorecardData | null;
+  checkpoint?: {
+    phase: string;
+    completedWaves: number[];
+    completedFiles: string[];
+    updatedAt: string;
   } | null;
   files: Array<{ path: string; size: number; tokens?: number; costUSD?: number }>;
 }
@@ -561,7 +572,21 @@ export default function RunPipeline() {
   const [loadingFile, setLoadingFile] = useState(false);
   const [copiedFile, setCopiedFile] = useState(false);
   const [approving, setApproving] = useState(false);
-  const [viewMode, setViewMode] = useState<"rendered" | "raw">("rendered");
+  const [viewMode, setViewMode] = useState<"rendered" | "raw" | "edit" | "diffs">("rendered");
+  const [editedContent, setEditedContent] = useState("");
+  const [savingFile, setSavingFile] = useState(false);
+  const [fileDiffs, setFileDiffs] = useState<FileDiffRecord[]>([]);
+  const [loadingDiffs, setLoadingDiffs] = useState(false);
+
+  // Follow-up iteration, spec revision, PR creation, and checkpoint resume state
+  const [iterationPrompt, setIterationPrompt] = useState("");
+  const [iterationPushPr, setIterationPushPr] = useState(false);
+  const [iterating, setIterating] = useState(false);
+  const [specFeedback, setSpecFeedback] = useState("");
+  const [revisingSpecs, setRevisingSpecs] = useState(false);
+  const [creatingPr, setCreatingPr] = useState(false);
+  const [resumingRun, setResumingRun] = useState(false);
+  const [resumeBudgetInput, setResumeBudgetInput] = useState("");
 
   // Close file modal with Escape key
   useEffect(() => {
@@ -575,12 +600,32 @@ export default function RunPipeline() {
     return () => window.removeEventListener("keydown", onKeyDown);
   }, [activeFile, loadingFile]);
 
+  const fetchFileDiffs = async (filePath: string) => {
+    const token = localStorage.getItem("token");
+    if (!token || !id) return;
+    setLoadingDiffs(true);
+    try {
+      const res = await fetch(`${ORCHESTRATOR_URL}/api/projects/${id}/diffs?path=${encodeURIComponent(filePath)}`, {
+        headers: { "Authorization": `Bearer ${token}` }
+      });
+      if (res.ok) {
+        const data = await res.json();
+        setFileDiffs(Array.isArray(data.diffs) ? data.diffs : []);
+      }
+    } catch {
+      setFileDiffs([]);
+    } finally {
+      setLoadingDiffs(false);
+    }
+  };
+
   const handleOpenFile = async (filePath: string) => {
     const token = localStorage.getItem("token");
     if (!token || !id) return;
     setLoadingFile(true);
     const isMarkdown = filePath.toLowerCase().endsWith(".md");
     setViewMode(isMarkdown ? "rendered" : "raw");
+    setFileDiffs([]);
     try {
       const res = await fetch(`${ORCHESTRATOR_URL}/api/projects/${id}/file?path=${encodeURIComponent(filePath)}`, {
         headers: {
@@ -591,6 +636,8 @@ export default function RunPipeline() {
         const data = await res.json();
         const matched = projectData?.files?.find(f => f.path === filePath);
         setActiveFile({ path: data.path, content: data.content, size: data.size, tokens: matched?.tokens, costUSD: matched?.costUSD });
+        setEditedContent(data.content || "");
+        void fetchFileDiffs(filePath);
       } else {
         toast("Failed to load file content.", "error");
       }
@@ -598,6 +645,153 @@ export default function RunPipeline() {
       toast("Error loading file content: " + e.message, "error");
     } finally {
       setLoadingFile(false);
+    }
+  };
+
+  const handleSaveFileEdit = async () => {
+    if (!activeFile || !id) return;
+    const token = localStorage.getItem("token");
+    if (!token) return;
+    setSavingFile(true);
+    try {
+      const res = await fetch(`${ORCHESTRATOR_URL}/api/projects/${id}/file`, {
+        method: "PUT",
+        headers: {
+          "Content-Type": "application/json",
+          "Authorization": `Bearer ${token}`
+        },
+        body: JSON.stringify({ path: activeFile.path, content: editedContent })
+      });
+      if (res.ok) {
+        const data = await res.json();
+        setActiveFile((prev) => prev ? { ...prev, content: editedContent, size: data.size ?? editedContent.length } : null);
+        setViewMode(activeFile.path.toLowerCase().endsWith(".md") ? "rendered" : "raw");
+        toast(`Saved edits to ${activeFile.path}.`, "success");
+        void fetchFileDiffs(activeFile.path);
+      } else {
+        const err = await res.json().catch(() => ({}));
+        toast(err.error || "Failed to save file changes.", "error");
+      }
+    } catch {
+      toast("Network error while saving file.", "error");
+    } finally {
+      setSavingFile(false);
+    }
+  };
+
+  const handleReviseSpecs = async (e: React.FormEvent) => {
+    e.preventDefault();
+    if (!specFeedback.trim() || !id) return;
+    const token = localStorage.getItem("token");
+    if (!token) return;
+    setRevisingSpecs(true);
+    try {
+      const res = await fetch(`${ORCHESTRATOR_URL}/api/projects/${id}/revise-specs`, {
+        method: "POST",
+        headers: {
+          "Content-Type": "application/json",
+          "Authorization": `Bearer ${token}`
+        },
+        body: JSON.stringify({ feedback: specFeedback.trim() })
+      });
+      if (res.ok) {
+        toast("Software Architect is applying your specification revisions.", "success");
+        setSpecFeedback("");
+      } else {
+        const err = await res.json().catch(() => ({}));
+        toast(err.error || "Failed to request spec revision.", "error");
+      }
+    } catch {
+      toast("Network error requesting specification revision.", "error");
+    } finally {
+      setRevisingSpecs(false);
+    }
+  };
+
+  const handleIterate = async (e: React.FormEvent) => {
+    e.preventDefault();
+    if (!iterationPrompt.trim() || !id) return;
+    const token = localStorage.getItem("token");
+    if (!token) return;
+    setIterating(true);
+    try {
+      const res = await fetch(`${ORCHESTRATOR_URL}/api/projects/${id}/iterate`, {
+        method: "POST",
+        headers: {
+          "Content-Type": "application/json",
+          "Authorization": `Bearer ${token}`
+        },
+        body: JSON.stringify({
+          instruction: iterationPrompt.trim(),
+          createPr: iterationPushPr
+        })
+      });
+      if (res.ok) {
+        setProjectData((prev) => prev ? { ...prev, status: "GENERATING" } : prev);
+        setIterationPrompt("");
+        toast("Surgical iteration started. Follow live tool edits in the console below.", "success");
+      } else {
+        const err = await res.json().catch(() => ({}));
+        toast(err.error || "Failed to start iteration.", "error");
+      }
+    } catch {
+      toast("Network error starting follow-up iteration.", "error");
+    } finally {
+      setIterating(false);
+    }
+  };
+
+  const handleCreatePr = async () => {
+    const token = localStorage.getItem("token");
+    if (!token || !id) return;
+    setCreatingPr(true);
+    try {
+      const res = await fetch(`${ORCHESTRATOR_URL}/api/projects/${id}/create-pr`, {
+        method: "POST",
+        headers: { "Authorization": `Bearer ${token}` }
+      });
+      const data = await res.json().catch(() => ({}));
+      if (res.ok) {
+        if (data.prUrl) {
+          setProjectData((prev) => prev ? { ...prev, prUrl: data.prUrl } : prev);
+        }
+        toast(data.message || "GitHub Pull Request created.", "success");
+      } else {
+        toast(data.error || "Failed to open GitHub Pull Request.", "error");
+      }
+    } catch {
+      toast("Network error creating GitHub Pull Request.", "error");
+    } finally {
+      setCreatingPr(false);
+    }
+  };
+
+  const handleResumeRun = async () => {
+    const token = localStorage.getItem("token");
+    if (!token || !id) return;
+    setResumingRun(true);
+    try {
+      const res = await fetch(`${ORCHESTRATOR_URL}/api/projects/${id}/resume`, {
+        method: "POST",
+        headers: {
+          "Content-Type": "application/json",
+          "Authorization": `Bearer ${token}`
+        },
+        body: JSON.stringify({
+          newBudgetUsd: resumeBudgetInput.trim() !== "" ? Number(resumeBudgetInput) : undefined
+        })
+      });
+      const data = await res.json().catch(() => ({}));
+      if (res.ok) {
+        setProjectData((prev) => prev ? { ...prev, status: "GENERATING" } : prev);
+        toast(data.message || "Resumed pipeline from last saved wave checkpoint.", "success");
+      } else {
+        toast(data.error || "Failed to resume pipeline.", "error");
+      }
+    } catch {
+      toast("Network error resuming pipeline.", "error");
+    } finally {
+      setResumingRun(false);
     }
   };
 
@@ -705,10 +899,14 @@ export default function RunPipeline() {
             cloud: data.cloud || "",
             projectScope: data.projectScope || "medium",
             vcsRepoUrl: data.vcsRepoUrl || null,
+            prUrl: data.prUrl || null,
+            budgetUsd: data.budgetUsd ?? null,
             createdAt: data.createdAt || "",
             status: data.status || "",
             costInfo: data.costInfo || { promptTokens: 0, completionTokens: 0, costUSD: 0 },
             contract: data.contract || null,
+            verificationReport: data.verificationReport || null,
+            checkpoint: data.checkpoint || null,
             files: data.files || []
           });
           if (data.logs && Array.isArray(data.logs) && data.logs.length > 0) {
@@ -1067,6 +1265,27 @@ export default function RunPipeline() {
                       >
                         Copy Clone
                       </button>
+                      {!isViewer && (
+                        <button
+                          type="button"
+                          onClick={handleCreatePr}
+                          disabled={creatingPr}
+                          className="px-3 py-1.5 rounded-full bg-indigo-50 hover:bg-indigo-100 border border-indigo-200/80 text-indigo-700 text-xs font-medium transition-colors disabled:opacity-50 cursor-pointer"
+                          title="Push feature branch valkyrie/<projectId> and open a GitHub Pull Request"
+                        >
+                          {creatingPr ? "Opening PR…" : projectData.prUrl ? "Update PR" : "Open PR"}
+                        </button>
+                      )}
+                      {sanitizeExternalUrl(projectData.prUrl) && (
+                        <a
+                          href={sanitizeExternalUrl(projectData.prUrl)!}
+                          target="_blank"
+                          rel="noopener noreferrer"
+                          className="px-3 py-1.5 rounded-full bg-emerald-50 hover:bg-emerald-100 border border-emerald-200/80 text-emerald-700 text-xs font-medium transition-colors"
+                        >
+                          View PR ↗
+                        </a>
+                      )}
                     </>
                   )}
 
@@ -1227,6 +1446,61 @@ export default function RunPipeline() {
             </div>
           )}
 
+          {/* Structured Verification & Release Scorecard */}
+          {projectData?.verificationReport && (
+            <VerificationScorecard
+              scorecard={projectData.verificationReport}
+              prUrl={sanitizeExternalUrl(projectData.prUrl)}
+              onOpenFile={handleOpenFile}
+            />
+          )}
+
+          {/* Resumable Checkpoint / Budget Pause Recovery Banner */}
+          {projectData && (projectData.status === "INTERRUPTED" || projectData.status === "BUDGET_EXCEEDED") && (
+            <div className="bg-white border-2 border-amber-300 rounded-3xl p-6 shadow-[0_8px_24px_rgba(245,158,11,0.1)] space-y-4">
+              <div className="flex flex-wrap items-start justify-between gap-3">
+                <div>
+                  <span className="inline-block px-2.5 py-0.5 rounded-full text-[10px] font-semibold bg-amber-50 text-amber-800 border border-amber-200/80 mb-1.5">
+                    {projectData.status === "BUDGET_EXCEEDED" ? "BUDGET CAP REACHED" : "INTERRUPTED — RESUMABLE"}
+                  </span>
+                  <h3 className="text-base font-semibold text-[#1D1D1F]">
+                    {projectData.status === "BUDGET_EXCEEDED"
+                      ? "Pipeline paused to protect your spend budget"
+                      : "Pipeline interrupted — checkpoint preserved"}
+                  </h3>
+                  <p className="text-xs text-[#6E6E73] mt-1">
+                    {projectData.checkpoint
+                      ? `Last checkpoint saved at phase ${projectData.checkpoint.phase} (${projectData.checkpoint.completedWaves.length} wave(s), ${projectData.checkpoint.completedFiles.length} file(s) cached on disk).`
+                      : "Completed workspace files are preserved on disk and will be reused on resume."}
+                  </p>
+                </div>
+              </div>
+              {!isViewer && (
+                <div className="flex flex-wrap items-center gap-3 pt-2 border-t border-black/[0.06]">
+                  {projectData.status === "BUDGET_EXCEEDED" && (
+                    <input
+                      type="number"
+                      min="0"
+                      step="1"
+                      value={resumeBudgetInput}
+                      onChange={(e) => setResumeBudgetInput(e.target.value)}
+                      placeholder={`New cap USD (was $${projectData.budgetUsd ?? 5})`}
+                      className="w-56 bg-[#F5F5F7] border border-[#D2D2D7] rounded-xl px-3 py-2 text-xs font-mono text-[#1D1D1F] focus:outline-none focus:bg-white focus:border-[#0071E3]"
+                    />
+                  )}
+                  <button
+                    type="button"
+                    disabled={resumingRun}
+                    onClick={handleResumeRun}
+                    className="px-5 py-2 rounded-full bg-[#0071E3] hover:bg-[#0077ED] text-white text-xs font-medium shadow-xs disabled:opacity-50 cursor-pointer"
+                  >
+                    {resumingRun ? "Resuming…" : "Resume from Checkpoint"}
+                  </button>
+                </div>
+              )}
+            </div>
+          )}
+
           {/* Approval Action Card when status is AWAITING_APPROVAL */}
           {projectData?.status === "AWAITING_APPROVAL" && (
             <div className="bg-white border-2 border-[#0071E3]/30 rounded-3xl p-6 sm:p-7 shadow-[0_8px_28px_rgba(0,113,227,0.08)] space-y-5">
@@ -1278,8 +1552,76 @@ export default function RunPipeline() {
                     <span>Approve &amp; Begin Code Implementation</span>
                   )}
                 </button>
+                <span className="text-[11px] text-[#86868B]">
+                  Tip: Click any spec file above and choose <strong>Edit</strong> to tweak directly, or request AI revisions below.
+                </span>
               </div>
+
+              {!isViewer && (
+                <form onSubmit={handleReviseSpecs} className="pt-3 border-t border-black/[0.06] flex flex-col sm:flex-row gap-2.5">
+                  <input
+                    type="text"
+                    value={specFeedback}
+                    onChange={(e) => setSpecFeedback(e.target.value)}
+                    placeholder="Request spec revisions before approving (e.g. add Redis caching & rate-limiting to API spec)…"
+                    className="flex-1 bg-[#F5F5F7] border border-transparent focus:bg-white focus:border-[#0071E3] focus:ring-4 focus:ring-[#0071E3]/15 rounded-xl px-3.5 py-2 text-xs text-[#1D1D1F] placeholder:text-[#86868B] focus:outline-none transition-all"
+                  />
+                  <button
+                    type="submit"
+                    disabled={revisingSpecs || !specFeedback.trim()}
+                    className="px-4 py-2 rounded-xl bg-[#F5F5F7] hover:bg-[#E8E8ED] border border-black/[0.06] text-[#1D1D1F] text-xs font-semibold shrink-0 disabled:opacity-50 cursor-pointer"
+                  >
+                    {revisingSpecs ? "Revising…" : "Revise Specs"}
+                  </button>
+                </form>
+              )}
             </div>
+          )}
+
+          {/* Interactive Follow-Up Iteration Prompt Bar (Surgical Feature / Bug-Fix Loop) */}
+          {projectData && !isViewer && ["ACTIVE", "COMPLETED", "FAILED", "CANCELLED"].includes(projectData.status) && projectData.files.length > 0 && (
+            <form
+              onSubmit={handleIterate}
+              className="bg-white border border-black/[0.06] rounded-3xl p-5 sm:p-6 shadow-[0_2px_16px_rgba(0,0,0,0.04)] space-y-3"
+            >
+              <div className="flex flex-wrap items-center justify-between gap-2">
+                <div>
+                  <h2 className="text-base font-semibold tracking-[-0.02em] text-[#1D1D1F]">
+                    Iterate on Workspace
+                  </h2>
+                  <p className="text-xs text-[#6E6E73]">
+                    Request follow-up features, refactors, or fixes — the Iteration Agent applies surgical edits and records unified diffs without regenerating the repo.
+                  </p>
+                </div>
+              </div>
+              <div className="flex flex-col sm:flex-row gap-2.5">
+                <input
+                  type="text"
+                  value={iterationPrompt}
+                  onChange={(e) => setIterationPrompt(e.target.value)}
+                  placeholder="e.g. Add pagination & CSV export to GET /v1/invoices with unit tests…"
+                  className="flex-1 bg-[#F5F5F7] border border-transparent focus:bg-white focus:border-[#0071E3] focus:ring-4 focus:ring-[#0071E3]/15 rounded-xl px-4 py-2.5 text-xs text-[#1D1D1F] placeholder:text-[#86868B] focus:outline-none transition-all"
+                />
+                <button
+                  type="submit"
+                  disabled={iterating || !iterationPrompt.trim()}
+                  className="px-5 py-2.5 rounded-xl bg-[#0071E3] hover:bg-[#0077ED] text-white text-xs font-medium shadow-xs disabled:opacity-50 shrink-0 cursor-pointer"
+                >
+                  {iterating ? "Applying…" : "Apply Iteration"}
+                </button>
+              </div>
+              {safeRepoUrl && (
+                <label className="inline-flex items-center gap-2 text-xs text-[#6E6E73] select-none cursor-pointer">
+                  <input
+                    type="checkbox"
+                    checked={iterationPushPr}
+                    onChange={(e) => setIterationPushPr(e.target.checked)}
+                    className="rounded border-[#D2D2D7] accent-[#0071E3]"
+                  />
+                  <span>Automatically push branch &amp; open/update GitHub Pull Request after iteration</span>
+                </label>
+              )}
+            </form>
           )}
 
           {/* Collapsible Architecture DAG Wave Preview (post-approval / completed runs) */}
@@ -1474,10 +1816,11 @@ export default function RunPipeline() {
               </div>
 
               <div className="flex items-center space-x-2.5">
-                {/* Apple Segmented Control: Rendered vs Raw */}
+                {/* Apple Segmented Control: Rendered vs Raw vs Edit vs Diffs */}
                 {activeFile && (
                   <div className="flex items-center bg-[#EBEBF0] rounded-xl p-0.5">
                     <button
+                      type="button"
                       onClick={() => setViewMode("rendered")}
                       className={`px-3 py-1 rounded-[10px] text-xs font-medium transition-all cursor-pointer ${
                         viewMode === "rendered"
@@ -1488,6 +1831,7 @@ export default function RunPipeline() {
                       Rendered
                     </button>
                     <button
+                      type="button"
                       onClick={() => setViewMode("raw")}
                       className={`px-3 py-1 rounded-[10px] text-xs font-medium transition-all cursor-pointer ${
                         viewMode === "raw"
@@ -1497,7 +1841,45 @@ export default function RunPipeline() {
                     >
                       Raw Code
                     </button>
+                    {!isViewer && (
+                      <button
+                        type="button"
+                        onClick={() => {
+                          setEditedContent(activeFile.content);
+                          setViewMode("edit");
+                        }}
+                        className={`px-3 py-1 rounded-[10px] text-xs font-medium transition-all cursor-pointer ${
+                          viewMode === "edit"
+                            ? "bg-white text-[#1D1D1F] shadow-xs"
+                            : "text-[#6E6E73] hover:text-[#1D1D1F]"
+                        }`}
+                      >
+                        Edit
+                      </button>
+                    )}
+                    <button
+                      type="button"
+                      onClick={() => setViewMode("diffs")}
+                      className={`px-3 py-1 rounded-[10px] text-xs font-medium transition-all cursor-pointer ${
+                        viewMode === "diffs"
+                          ? "bg-white text-[#1D1D1F] shadow-xs"
+                          : "text-[#6E6E73] hover:text-[#1D1D1F]"
+                      }`}
+                    >
+                      Diffs{fileDiffs.length > 0 ? ` (${fileDiffs.length})` : ""}
+                    </button>
                   </div>
+                )}
+
+                {activeFile && viewMode === "edit" && !isViewer && (
+                  <button
+                    type="button"
+                    disabled={savingFile}
+                    onClick={handleSaveFileEdit}
+                    className="px-3.5 py-1.5 rounded-full bg-[#0071E3] hover:bg-[#0077ED] text-white text-xs font-medium transition-all disabled:opacity-50 cursor-pointer"
+                  >
+                    {savingFile ? "Saving…" : "Save Changes"}
+                  </button>
                 )}
 
                 {activeFile && (
@@ -1536,6 +1918,19 @@ export default function RunPipeline() {
               ) : activeFile ? (
                 viewMode === "rendered" ? (
                   <SimpleMarkdownView content={activeFile.content} />
+                ) : viewMode === "edit" ? (
+                  <textarea
+                    value={editedContent}
+                    onChange={(e) => setEditedContent(e.target.value)}
+                    rows={24}
+                    className="w-full h-[60vh] font-mono text-xs text-[#1D1D1F] bg-[#FAFAFC] border border-[#D2D2D7] focus:bg-white focus:border-[#0071E3] focus:ring-4 focus:ring-[#0071E3]/15 rounded-2xl p-4 leading-relaxed focus:outline-none resize-none"
+                  />
+                ) : viewMode === "diffs" ? (
+                  loadingDiffs ? (
+                    <div className="py-12 text-center text-xs text-[#6E6E73]">Loading diff history…</div>
+                  ) : (
+                    <DiffViewer diffs={fileDiffs} />
+                  )
                 ) : (
                   <pre className="whitespace-pre-wrap leading-relaxed select-text font-mono text-xs text-[#1D1D1F] bg-[#FAFAFC] p-4 rounded-2xl border border-black/[0.06]">
                     <code>{activeFile.content}</code>

@@ -18,6 +18,7 @@ interface AdminStats {
 interface Company {
   id: string;
   name: string;
+  monthlyBudgetUsd?: number | null;
   createdAt: string;
 }
 
@@ -55,8 +56,13 @@ export default function AdminDashboard() {
   const [hasGoogleApiKey, setHasGoogleApiKey] = useState(false);
   const [hasAnthropicApiKey, setHasAnthropicApiKey] = useState(false);
   const [hasOpenaiApiKey, setHasOpenaiApiKey] = useState(false);
+  const [keysEncrypted, setKeysEncrypted] = useState(true);
+  const [fallbackProviders, setFallbackProviders] = useState<string[]>(["google", "openai", "anthropic"]);
+  const [defaultRunBudgetUsd, setDefaultRunBudgetUsd] = useState("5.00");
   const [ollamaIp, setOllamaIp] = useState("http://localhost:11434");
   const [settingsLoading, setSettingsLoading] = useState(false);
+  const [companyBudgetInput, setCompanyBudgetInput] = useState("");
+  const [savingCompanyBudget, setSavingCompanyBudget] = useState(false);
 
   // User edit / delete state + Apple feedback
   const [updatingUserId, setUpdatingUserId] = useState<string | null>(null);
@@ -80,6 +86,7 @@ export default function AdminDashboard() {
 
   const [newUserEmail, setNewUserEmail] = useState("");
   const [newUserName, setNewUserName] = useState("");
+  const [newUserPassword, setNewUserPassword] = useState("");
   const [newUserRole, setNewUserRole] = useState("user");
   const [newUserTenantId, setNewUserTenantId] = useState("");
   const [creatingUser, setCreatingUser] = useState(false);
@@ -98,6 +105,13 @@ export default function AdminDashboard() {
         setHasGoogleApiKey(Boolean(data.hasGoogleApiKey));
         setHasAnthropicApiKey(Boolean(data.hasAnthropicApiKey));
         setHasOpenaiApiKey(Boolean(data.hasOpenaiApiKey));
+        setKeysEncrypted(data.keysEncrypted !== false);
+        if (Array.isArray(data.fallbackProviders)) {
+          setFallbackProviders(data.fallbackProviders);
+        }
+        if (data.defaultRunBudgetUsd !== undefined) {
+          setDefaultRunBudgetUsd(String(data.defaultRunBudgetUsd));
+        }
         setGoogleApiKey("");
         setAnthropicApiKey("");
         setOpenaiApiKey("");
@@ -155,7 +169,9 @@ export default function AdminDashboard() {
           googleApiKey,
           anthropicApiKey,
           openaiApiKey,
-          ollamaIp
+          ollamaIp,
+          fallbackProviders,
+          defaultRunBudgetUsd: defaultRunBudgetUsd === "" ? 0 : Number(defaultRunBudgetUsd)
         })
       });
       if (response.ok) {
@@ -227,6 +243,7 @@ export default function AdminDashboard() {
         body: JSON.stringify({
           email: newUserEmail,
           name: newUserName || undefined,
+          password: newUserPassword || undefined,
           role: newUserRole,
           tenantId: newUserTenantId
         })
@@ -235,6 +252,7 @@ export default function AdminDashboard() {
         toast(`User "${newUserEmail}" provisioned with ${newUserRole} access.`, "success");
         setNewUserEmail("");
         setNewUserName("");
+        setNewUserPassword("");
         fetchAdminLists(token);
       } else {
         const err = await response.json();
@@ -305,6 +323,7 @@ export default function AdminDashboard() {
 
   const selectCompany = async (company: Company) => {
     setSelectedCompanyDetail(company);
+    setCompanyBudgetInput(company.monthlyBudgetUsd !== null && company.monthlyBudgetUsd !== undefined ? String(company.monthlyBudgetUsd) : "");
     const token = localStorage.getItem("token");
     if (!token) return;
 
@@ -322,6 +341,44 @@ export default function AdminDashboard() {
     } finally {
       setLoadingProjects(false);
     }
+  };
+
+  const handleSaveCompanyBudget = async () => {
+    if (!selectedCompanyDetail) return;
+    const token = localStorage.getItem("token");
+    if (!token) return;
+    setSavingCompanyBudget(true);
+    try {
+      const res = await fetch(`${ORCHESTRATOR_URL}/api/admin/companies/${selectedCompanyDetail.id}/budget`, {
+        method: "PATCH",
+        headers: {
+          "Content-Type": "application/json",
+          "Authorization": `Bearer ${token}`
+        },
+        body: JSON.stringify({
+          monthlyBudgetUsd: companyBudgetInput.trim() === "" ? null : Number(companyBudgetInput)
+        })
+      });
+      if (res.ok) {
+        const updated = await res.json();
+        setSelectedCompanyDetail(updated);
+        setCompanies((prev) => prev.map((c) => (c.id === updated.id ? { ...c, monthlyBudgetUsd: updated.monthlyBudgetUsd } : c)));
+        toast(`Updated monthly budget cap for ${updated.name}.`, "success");
+      } else {
+        const err = await res.json().catch(() => ({}));
+        toast(err.error || "Failed to save company budget.", "error");
+      }
+    } catch {
+      toast("Network error while saving company budget.", "error");
+    } finally {
+      setSavingCompanyBudget(false);
+    }
+  };
+
+  const toggleFallbackProvider = (prov: string) => {
+    setFallbackProviders((prev) =>
+      prev.includes(prov) ? prev.filter((p) => p !== prov) : [...prev, prov]
+    );
   };
 
   const fetchAdminStats = async (token: string) => {
@@ -497,8 +554,14 @@ export default function AdminDashboard() {
 
         {/* AI Global Configuration Section */}
         <section className="bg-white border border-black/[0.06] rounded-3xl p-7 shadow-[0_2px_16px_rgba(0,0,0,0.04)]">
-          <h2 className="text-xl font-semibold tracking-[-0.02em] text-[#1D1D1F] mb-1.5">Swarm AI Engine Configuration</h2>
-          <p className="text-[#6E6E73] text-sm mb-6">Select the LLM provider and model deployed for multi-agent planning, synthesis, and verification runs.</p>
+          <div className="flex flex-wrap items-center justify-between gap-2 mb-1.5">
+            <h2 className="text-xl font-semibold tracking-[-0.02em] text-[#1D1D1F]">Swarm AI Engine Configuration</h2>
+            <span className="inline-flex items-center gap-1.5 px-2.5 py-1 rounded-full bg-emerald-50 border border-emerald-200/80 text-[11px] font-medium text-emerald-700">
+              <span className="w-1.5 h-1.5 rounded-full bg-emerald-500" />
+              {keysEncrypted ? "AES-256-GCM Encrypted Vault" : "Vault Ready (Save to Encrypt)"}
+            </span>
+          </div>
+          <p className="text-[#6E6E73] text-sm mb-6">Select the primary LLM provider, automatic cross-provider failover chain, and default per-run USD spend guard.</p>
 
           <form onSubmit={handleModelChange} className="space-y-6 max-w-4xl">
             <div className="grid grid-cols-1 md:grid-cols-2 gap-6">
@@ -635,6 +698,57 @@ export default function AdminDashboard() {
               </div>
             )}
 
+            <div className="grid grid-cols-1 md:grid-cols-2 gap-6 pt-2 border-t border-black/[0.06]">
+              <div>
+                <label className="block text-xs font-medium text-[#6E6E73] mb-2">
+                  Automatic Provider Failover Chain
+                </label>
+                <div className="flex flex-wrap gap-2">
+                  {(["google", "anthropic", "openai", "ollama"] as const)
+                    .filter((p) => p !== selectedProvider)
+                    .map((prov) => {
+                      const active = fallbackProviders.includes(prov);
+                      return (
+                        <button
+                          key={prov}
+                          type="button"
+                          onClick={() => toggleFallbackProvider(prov)}
+                          className={`px-3 py-1.5 rounded-full text-xs font-medium border transition-colors cursor-pointer capitalize ${
+                            active
+                              ? "bg-[#0071E3]/[0.1] text-[#0071E3] border-[#0071E3]/30"
+                              : "bg-[#F5F5F7] text-[#6E6E73] border-black/[0.06] hover:text-[#1D1D1F]"
+                          }`}
+                        >
+                          {active ? "✓ " : ""}{prov}
+                        </button>
+                      );
+                    })}
+                </div>
+                <p className="text-[11px] text-[#86868B] mt-1.5">
+                  If the primary provider returns 429/529 or times out, Valkyrie automatically fails over to enabled providers with valid keys.
+                </p>
+              </div>
+
+              <div>
+                <label className="block text-xs font-medium text-[#6E6E73] mb-1.5">
+                  Default Per-Run Spend Budget Cap (USD)
+                </label>
+                <input
+                  type="number"
+                  min="0"
+                  max="10000"
+                  step="0.50"
+                  value={defaultRunBudgetUsd}
+                  onChange={(e) => setDefaultRunBudgetUsd(e.target.value)}
+                  placeholder="5.00"
+                  className={`${inputClass} font-mono`}
+                />
+                <p className="text-[11px] text-[#86868B] mt-1.5">
+                  Set to 0 for unlimited. Runs pause cleanly at a resumable checkpoint if spend hits this cap.
+                </p>
+              </div>
+            </div>
+
             <div className="flex justify-end">
               <button
                 type="submit"
@@ -767,6 +881,17 @@ export default function AdminDashboard() {
                     ))}
                   </select>
                 </div>
+                <div className="sm:col-span-2">
+                  <label className="block text-xs font-medium text-[#6E6E73] mb-1">Initial Password (Optional — enables Email &amp; Password sign-in)</label>
+                  <input
+                    type="password"
+                    minLength={8}
+                    placeholder="Min 8 characters (leave blank for SSO-only)"
+                    value={newUserPassword}
+                    onChange={(e) => setNewUserPassword(e.target.value)}
+                    className={compactInputClass}
+                  />
+                </div>
               </div>
               <button
                 type="submit"
@@ -847,8 +972,27 @@ export default function AdminDashboard() {
                 <p className="text-base font-semibold text-[#1D1D1F] mt-1">{new Date(selectedCompanyDetail.createdAt).toLocaleDateString()}</p>
               </div>
               <div className="bg-[#F5F5F7] p-4 rounded-2xl border border-black/[0.04]">
-                <span className="text-xs text-[#86868B] font-medium">Associated Projects</span>
-                <p className="text-lg font-semibold text-[#0071E3] mt-1">{selectedCompanyProjects.length}</p>
+                <span className="text-xs text-[#86868B] font-medium">Monthly Budget Cap (USD)</span>
+                <div className="flex items-center gap-2 mt-1.5">
+                  <input
+                    type="number"
+                    min="0"
+                    max="100000"
+                    step="5"
+                    value={companyBudgetInput}
+                    onChange={(e) => setCompanyBudgetInput(e.target.value)}
+                    placeholder="Unlimited"
+                    className="w-full bg-white border border-[#D2D2D7] rounded-xl px-2.5 py-1.5 text-xs font-mono text-[#1D1D1F] focus:outline-none focus:border-[#0071E3]"
+                  />
+                  <button
+                    type="button"
+                    disabled={savingCompanyBudget}
+                    onClick={handleSaveCompanyBudget}
+                    className="px-3 py-1.5 rounded-xl bg-[#0071E3] hover:bg-[#0077ED] text-white text-xs font-medium shrink-0 disabled:opacity-50 cursor-pointer"
+                  >
+                    {savingCompanyBudget ? "Saving…" : "Save"}
+                  </button>
+                </div>
               </div>
             </div>
 

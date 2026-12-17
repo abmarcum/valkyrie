@@ -5,6 +5,7 @@ import { useRouter } from "next/navigation";
 import { ORCHESTRATOR_URL } from "@/lib/config";
 import { getUserSession, type UserSession } from "@/lib/auth";
 import { useToast, ToastStack, ConfirmDialog } from "@/components/AppleFeedback";
+import { STARTER_BLUEPRINTS, type StarterBlueprint } from "@/lib/blueprints";
 
 interface Project {
   id: string;
@@ -42,6 +43,11 @@ export default function Dashboard() {
   const [description, setDescription] = useState("");
   const [attachedFiles, setAttachedFiles] = useState<AttachedFile[]>([]);
   const fileInputRef = useRef<HTMLInputElement | null>(null);
+
+  const [workspaceMode, setWorkspaceMode] = useState<"greenfield" | "import">("greenfield");
+  const [importRepoUrl, setImportRepoUrl] = useState("");
+  const [budgetUsd, setBudgetUsd] = useState("5.00");
+  const [creatingRun, setCreatingRun] = useState(false);
 
   const [language, setLanguage] = useState("go");
   const [cloud, setCloud] = useState("aws");
@@ -121,8 +127,20 @@ export default function Dashboard() {
   }, [router]);
 
   const handleLogout = () => {
+    void fetch(`${ORCHESTRATOR_URL}/api/auth/logout`, { method: "POST", credentials: "include" }).catch(() => {});
     localStorage.removeItem("token");
     router.push("/login");
+  };
+
+  const applyBlueprint = (bp: StarterBlueprint) => {
+    setWorkspaceMode("greenfield");
+    setName(bp.projectName);
+    setLanguage(bp.language);
+    setCloud(bp.cloud);
+    setDbPlatform(bp.dbPlatform);
+    setProjectScope(bp.projectScope);
+    setDescription(bp.description);
+    toast(`Loaded "${bp.title}" starter blueprint.`, "info");
   };
 
   const handleDeleteClick = (project: Project, e: React.MouseEvent) => {
@@ -232,8 +250,13 @@ export default function Dashboard() {
       return;
     }
     if (!name) return;
+    if (workspaceMode === "import" && !importRepoUrl.trim()) {
+      toast("Please enter an HTTPS Git repository URL to import.", "warning");
+      return;
+    }
     const projectId = `proj-${Date.now()}`;
     const token = localStorage.getItem("token");
+    setCreatingRun(true);
 
     // Append text extracted from uploaded specification documents
     let combinedDescription = description.trim();
@@ -260,8 +283,10 @@ export default function Dashboard() {
           cloud: cloud.toUpperCase(),
           dbPlatform,
           projectScope,
+          budgetUsd: budgetUsd ? Number(budgetUsd) : undefined,
+          importRepoUrl: workspaceMode === "import" ? importRepoUrl.trim() : undefined,
           description: combinedDescription,
-          vcsRepo,
+          vcsRepo: vcsRepo || (workspaceMode === "import" ? importRepoUrl.trim() : ""),
           vcsAuthType,
           githubInstallationId: vcsAuthType === "github_app" ? githubInstallationId : undefined,
           tenantId: user?.role === "admin" ? selectedCompanyId : undefined
@@ -277,6 +302,8 @@ export default function Dashboard() {
     } catch (err) {
       console.error("Error communicating with orchestrator:", err);
       toast("Unable to reach the orchestrator service.", "error");
+    } finally {
+      setCreatingRun(false);
     }
   };
 
@@ -361,8 +388,67 @@ export default function Dashboard() {
         
         {/* Creator Form */}
         <section className="lg:col-span-2 bg-white border border-black/[0.06] rounded-3xl p-7 sm:p-8 shadow-[0_2px_16px_rgba(0,0,0,0.04)]">
-          <h2 className="text-2xl font-semibold tracking-[-0.025em] text-[#1D1D1F] mb-1.5">Create New Application</h2>
-          <p className="text-[#6E6E73] text-sm mb-7">Describe the system you need. Valkyrie&apos;s multi-agent pipeline will architect, synthesize, audit, and deploy it.</p>
+          <div className="flex flex-wrap items-start justify-between gap-4 mb-6">
+            <div>
+              <h2 className="text-2xl font-semibold tracking-[-0.025em] text-[#1D1D1F] mb-1">
+                {workspaceMode === "greenfield" ? "Create New Application" : "Import Existing Repository"}
+              </h2>
+              <p className="text-[#6E6E73] text-sm">
+                {workspaceMode === "greenfield"
+                  ? "Describe the system you need or start from a curated blueprint."
+                  : "Clone an existing HTTPS Git repository, index its public signatures, and run surgical agent iterations."}
+              </p>
+            </div>
+            <div className="inline-flex bg-[#F5F5F7] p-1 rounded-2xl border border-black/[0.05] shrink-0">
+              <button
+                type="button"
+                onClick={() => setWorkspaceMode("greenfield")}
+                className={`px-3.5 py-1.5 rounded-xl text-xs font-medium transition-all cursor-pointer ${
+                  workspaceMode === "greenfield"
+                    ? "bg-white text-[#1D1D1F] shadow-xs"
+                    : "text-[#6E6E73] hover:text-[#1D1D1F]"
+                }`}
+              >
+                New App
+              </button>
+              <button
+                type="button"
+                onClick={() => setWorkspaceMode("import")}
+                className={`px-3.5 py-1.5 rounded-xl text-xs font-medium transition-all cursor-pointer ${
+                  workspaceMode === "import"
+                    ? "bg-white text-[#1D1D1F] shadow-xs"
+                    : "text-[#6E6E73] hover:text-[#1D1D1F]"
+                }`}
+              >
+                Import Repo
+              </button>
+            </div>
+          </div>
+
+          {/* Starter Blueprint Templates */}
+          {workspaceMode === "greenfield" && !isViewer && (
+            <div className="mb-6 space-y-2">
+              <div className="flex items-center justify-between">
+                <span className="text-xs font-medium text-[#86868B] uppercase tracking-wider">Starter Blueprints</span>
+                <span className="text-[11px] text-[#86868B]">One-click prefill</span>
+              </div>
+              <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-4 gap-2.5">
+                {STARTER_BLUEPRINTS.map((bp) => (
+                  <button
+                    key={bp.id}
+                    type="button"
+                    onClick={() => applyBlueprint(bp)}
+                    className="text-left p-3 rounded-2xl bg-[#FAFAFC] hover:bg-white border border-black/[0.06] hover:border-[#0071E3]/40 transition-all cursor-pointer group"
+                  >
+                    <div className="text-xs font-semibold text-[#1D1D1F] group-hover:text-[#0071E3] transition-colors">
+                      {bp.title}
+                    </div>
+                    <p className="text-[11px] text-[#6E6E73] mt-0.5 leading-snug">{bp.subtitle}</p>
+                  </button>
+                ))}
+              </div>
+            </div>
+          )}
 
           {isViewer && (
             <div className="mb-6 p-4 rounded-2xl bg-amber-50 border border-amber-200/80 text-xs text-amber-800">
@@ -400,6 +486,24 @@ export default function Dashboard() {
                 </div>
               )}
             </div>
+
+            {workspaceMode === "import" && (
+              <div>
+                <label className={labelClass}>Source Git Repository URL (HTTPS)</label>
+                <input
+                  type="url"
+                  placeholder="https://github.com/your-org/existing-service"
+                  value={importRepoUrl}
+                  onChange={(e) => setImportRepoUrl(e.target.value)}
+                  className={`${inputClass} font-mono`}
+                  required={workspaceMode === "import"}
+                  disabled={isViewer}
+                />
+                <p className="text-[11px] text-[#86868B] mt-1.5">
+                  Valkyrie will shallow-clone this repository, index its public signatures, run an initial OWASP scan, and open the workspace for targeted iterations and PR creation.
+                </p>
+              </div>
+            )}
 
             <div>
               <div className="flex items-center justify-between mb-1.5">
@@ -596,6 +700,21 @@ export default function Dashboard() {
                   <option value="redis">Redis (In-Memory Key/Value)</option>
                 </select>
               </div>
+
+              <div>
+                <label className={labelClass}>Spend Budget Cap (USD)</label>
+                <input
+                  type="number"
+                  min="0"
+                  max="10000"
+                  step="0.50"
+                  value={budgetUsd}
+                  onChange={(e) => setBudgetUsd(e.target.value)}
+                  placeholder="5.00"
+                  className={`${inputClass} font-mono`}
+                  disabled={isViewer}
+                />
+              </div>
             </div>
 
             {/* VCS configuration section */}
@@ -651,9 +770,15 @@ export default function Dashboard() {
             <button
               type="submit"
               className="w-full py-3 bg-[#0071E3] hover:bg-[#0077ED] active:scale-[0.99] text-white font-medium text-sm rounded-xl transition-all shadow-sm disabled:opacity-50 cursor-pointer"
-              disabled={isViewer}
+              disabled={isViewer || creatingRun}
             >
-              Initialize Agent Swarm Run
+              {creatingRun
+                ? workspaceMode === "import"
+                  ? "Cloning & Indexing Repository..."
+                  : "Initializing Agent Swarm..."
+                : workspaceMode === "import"
+                ? "Clone & Index Existing Repository"
+                : "Initialize Agent Swarm Run"}
             </button>
           </form>
         </section>
