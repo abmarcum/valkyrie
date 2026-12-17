@@ -5,6 +5,7 @@ import os from "os";
 import {
   loadDotenv,
   validateTestScriptSafety,
+  isSubstantiveTestFile,
   isValidProjectId,
   resolveSafePath,
   buildSafeSandboxEnv
@@ -96,5 +97,17 @@ describe("QA Runner path and sandbox env security", () => {
     delete process.env.ORCHESTRATOR_INTERNAL_SECRET;
     delete process.env.JWT_SECRET;
     delete process.env.COHERE_API_KEY;
+  });
+
+  it("distinguishes substantive Developer test suites from placeholders", () => {
+    const realGoTest = `package server\nimport "testing"\nfunc TestHealth(t *testing.T) {\n  if 1 != 1 {\n    t.Fatalf("expected 1")\n  }\n}`;
+    const placeholderGo = `package main\nimport "testing"\nfunc TestApp(t *testing.T){}`;
+    const realPyTest = `import unittest\nclass TestBilling(unittest.TestCase):\n    def test_total(self):\n        self.assertEqual(10 + 5, 15)\n`;
+    const placeholderPy = `# Placeholder test suite`;
+
+    expect(isSubstantiveTestFile(realGoTest, "server_test.go")).toBe(true);
+    expect(isSubstantiveTestFile(placeholderGo, "main_test.go")).toBe(false);
+    expect(isSubstantiveTestFile(realPyTest, "tests/test_billing.py")).toBe(true);
+    expect(isSubstantiveTestFile(placeholderPy, "test.py")).toBe(false);
   });
 });
