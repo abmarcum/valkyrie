@@ -245,7 +245,7 @@ export async function generateAIAssertions(
   codebasePrompt += "Here is the codebase files that you need to write tests for:\n\n";
   
   codeFiles.forEach(f => {
-    const fileSnippet = f.content.length > 2500 ? f.content.substring(0, 2500) + "\n...[truncated for test synthesis]" : f.content;
+    const fileSnippet = f.content.length > 8000 ? f.content.substring(0, 8000) + "\n...[truncated for test synthesis]" : f.content;
     codebasePrompt += `=== File: ${f.name} ===\n${fileSnippet}\n\n`;
   });
   
@@ -303,6 +303,34 @@ Output ONLY the raw code inside a markdown code block (between \`\`\`${ext === "
     console.error("[QA Agent] Error contacting LLM proxy:", err.message);
   }
   return "";
+}
+
+// Detect whether a test file already contains real assertions rather than a stub/placeholder
+export function isSubstantiveTestFile(content: string, filename: string): boolean {
+  if (!content || content.trim().length < 80) return false;
+  if (/placeholder test suite|Math\.random\(\)\s*>\s*0\.5|random\.random\(\)\s*>\s*0\.5/i.test(content)) {
+    return false;
+  }
+  const ext = path.extname(filename).toLowerCase();
+  if (ext === ".go") {
+    return /func\s+Test\w+\s*\(/.test(content) && /(t\.(Error|Fatal|Fail)|assert\.|require\.|if\s+.+!=)/.test(content);
+  }
+  if (ext === ".py") {
+    return /(def\s+test_\w+|unittest\.TestCase)/.test(content) && /(assert|assertEqual|assertTrue|assertRaises)/.test(content);
+  }
+  if (ext === ".js" || ext === ".ts") {
+    return /(assert\.|expect\(|it\(|test\(|describe\()/.test(content);
+  }
+  if (ext === ".java") {
+    return /@Test/.test(content) && /(assert|verify\()/i.test(content);
+  }
+  if (ext === ".cs") {
+    return /(\[Fact\]|\[Test\]|\[Theory\])/.test(content) && /Assert\./.test(content);
+  }
+  if (ext === ".cpp") {
+    return /(TEST\(|assert\(|EXPECT_|ASSERT_)/.test(content);
+  }
+  return false;
 }
 
 // Validate that generated test scripts do not contain dangerous shell or external network calls
@@ -686,14 +714,18 @@ async function executeQA(targetProjectId?: string) {
     }
 
     const ext = testFile.name.endsWith(".go") ? "go" : testFile.name.endsWith(".java") ? "java" : testFile.name.endsWith(".cpp") ? "cpp" : testFile.name.endsWith(".cs") ? "cs" : testFile.name.endsWith(".js") ? "js" : "py";
-    const aiTestContent = await generateAIAssertions(files, testFile.name, ext, currentProjId);
-    if (aiTestContent) {
-      const safetyCheck = validateTestScriptSafety(aiTestContent);
-      if (!safetyCheck.safe) {
-        console.warn(`[QA Agent] Restricted pattern detected in AI assertions (${safetyCheck.reason}). Rejecting unsafe test script to preserve environment isolation.`);
-      } else {
-        fs.writeFileSync(testFilePath, aiTestContent);
-        console.log(`[QA Agent] Overwrote mock runner with AI assertions inside: ${testFile.name}`);
+    if (isSubstantiveTestFile(testFile.content, testFile.name)) {
+      console.log(`[QA Agent] Preserving substantive Developer-authored test suite in '${testFile.name}' (skipping blind overwrite).`);
+    } else {
+      const aiTestContent = await generateAIAssertions(files, testFile.name, ext, currentProjId);
+      if (aiTestContent) {
+        const safetyCheck = validateTestScriptSafety(aiTestContent);
+        if (!safetyCheck.safe) {
+          console.warn(`[QA Agent] Restricted pattern detected in AI assertions (${safetyCheck.reason}). Rejecting unsafe test script to preserve environment isolation.`);
+        } else {
+          fs.writeFileSync(testFilePath, aiTestContent);
+          console.log(`[QA Agent] Overwrote placeholder test file with AI assertions inside: ${testFile.name}`);
+        }
       }
     }
 

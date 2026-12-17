@@ -7,6 +7,7 @@ import {
   verifyApplicationStartup,
   sendReport,
   validateTestScriptSafety,
+  isSubstantiveTestFile,
   isValidProjectId,
   resolveSafePath,
   buildSafeSandboxEnv,
@@ -117,6 +118,45 @@ async function handleRawRequest(line: string) {
                 },
                 required: ["projectId"]
               }
+            },
+            {
+              name: "list_files",
+              description: "List files inside the local sandbox workspace for a project.",
+              inputSchema: {
+                type: "object",
+                properties: {
+                  projectId: { type: "string", description: "The project ID." }
+                },
+                required: ["projectId"]
+              }
+            },
+            {
+              name: "read_file",
+              description: "Read a file inside the project's sandbox workspace with optional line range.",
+              inputSchema: {
+                type: "object",
+                properties: {
+                  projectId: { type: "string", description: "The project ID." },
+                  path: { type: "string", description: "Relative path inside sandbox." },
+                  startLine: { type: "number", description: "Optional 1-based start line." },
+                  endLine: { type: "number", description: "Optional 1-based end line." }
+                },
+                required: ["projectId", "path"]
+              }
+            },
+            {
+              name: "edit_file",
+              description: "Apply a surgical search-and-replace edit to a file in the project's sandbox workspace.",
+              inputSchema: {
+                type: "object",
+                properties: {
+                  projectId: { type: "string", description: "The project ID." },
+                  path: { type: "string", description: "Relative path inside sandbox." },
+                  oldText: { type: "string", description: "Exact existing substring to replace." },
+                  newText: { type: "string", description: "Replacement text." }
+                },
+                required: ["projectId", "path", "oldText", "newText"]
+              }
             }
           ]
         });
@@ -176,6 +216,63 @@ async function handleToolCall(name: string, args: any): Promise<any> {
       fs.writeFileSync(filePath, file.content);
     }
   };
+
+  if (name === "list_files") {
+    if (!fs.existsSync(sandboxDir)) {
+      const files = await downloadWorkspaceFiles(projectId);
+      writeFilesSafely(files);
+    }
+    const collected: string[] = [];
+    const walk = (dir: string, relBase: string) => {
+      for (const entry of fs.readdirSync(dir)) {
+        if (entry === ".git" || entry === "node_modules" || entry === "build") continue;
+        const full = path.join(dir, entry);
+        const rel = relBase ? `${relBase}/${entry}` : entry;
+        const st = fs.statSync(full);
+        if (st.isDirectory()) walk(full, rel);
+        else if (st.isFile()) collected.push(`${rel} (${st.size} bytes)`);
+      }
+    };
+    if (fs.existsSync(sandboxDir)) walk(sandboxDir, "");
+    return {
+      content: [{ type: "text", text: collected.join("\n") || "(empty sandbox)" }],
+      isError: false
+    };
+  }
+
+  if (name === "read_file") {
+    const relPath = String(args?.path || "").trim();
+    const safeFile = resolveSafePath(sandboxDir, relPath);
+    if (!safeFile || !fs.existsSync(safeFile)) {
+      return { content: [{ type: "text", text: `File not found or invalid path: ${relPath}` }], isError: true };
+    }
+    const lines = fs.readFileSync(safeFile, "utf-8").split(/\r?\n/);
+    const start = Math.max(1, Number(args?.startLine) || 1);
+    const end = Math.min(lines.length, Number(args?.endLine) || Math.min(lines.length, start + 249));
+    const slice = lines.slice(start - 1, end).map((l, idx) => `${start + idx}: ${l}`).join("\n");
+    return { content: [{ type: "text", text: slice }], isError: false };
+  }
+
+  if (name === "edit_file") {
+    const relPath = String(args?.path || "").trim();
+    const oldText = String(args?.oldText || "");
+    const newText = String(args?.newText || "");
+    const safeFile = resolveSafePath(sandboxDir, relPath);
+    if (!safeFile || !fs.existsSync(safeFile)) {
+      return { content: [{ type: "text", text: `File not found or invalid path: ${relPath}` }], isError: true };
+    }
+    if (!oldText) {
+      return { content: [{ type: "text", text: "oldText must be non-empty" }], isError: true };
+    }
+    const current = fs.readFileSync(safeFile, "utf-8");
+    const firstIdx = current.indexOf(oldText);
+    if (firstIdx === -1 || current.indexOf(oldText, firstIdx + 1) !== -1) {
+      return { content: [{ type: "text", text: `oldText must match uniquely in ${relPath}` }], isError: true };
+    }
+    const updated = current.slice(0, firstIdx) + newText + current.slice(firstIdx + oldText.length);
+    fs.writeFileSync(safeFile, updated, "utf-8");
+    return { content: [{ type: "text", text: `Updated ${relPath}` }], isError: false };
+  }
 
   if (name === "verify_app_startup") {
     const files = await downloadWorkspaceFiles(projectId);
@@ -260,14 +357,18 @@ async function handleToolCall(name: string, args: any): Promise<any> {
     }
 
     const ext = testFile.name.endsWith(".js") ? "js" : "py";
-    const aiTestContent = await generateAIAssertions(files, testFile.name, ext, projectId);
-    if (aiTestContent) {
-      const safetyCheck = validateTestScriptSafety(aiTestContent);
-      if (!safetyCheck.safe) {
-        debugLog(`Rejected unsafe AI-generated test script: ${safetyCheck.reason}`);
-      } else {
-        fs.writeFileSync(testFilePath, aiTestContent);
+    if (!isSubstantiveTestFile(testFile.content, testFile.name)) {
+      const aiTestContent = await generateAIAssertions(files, testFile.name, ext, projectId);
+      if (aiTestContent) {
+        const safetyCheck = validateTestScriptSafety(aiTestContent);
+        if (!safetyCheck.safe) {
+          debugLog(`Rejected unsafe AI-generated test script: ${safetyCheck.reason}`);
+        } else {
+          fs.writeFileSync(testFilePath, aiTestContent);
+        }
       }
+    } else {
+      debugLog(`Preserving substantive Developer-authored test suite: ${testFile.name}`);
     }
 
     let testBin = "";

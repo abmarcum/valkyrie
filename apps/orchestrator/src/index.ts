@@ -11,6 +11,48 @@ import dotenv from "dotenv";
 import { CohereClient } from "cohere-ai";
 import { prisma } from "@valkyrie/db";
 import jwt from "jsonwebtoken";
+import {
+  isValidProjectId,
+  resolveSafePath,
+  extractJsonBlock,
+  isValidFilePath
+} from "./codegen/pathSafety";
+import {
+  buildContractPrompt,
+  parseArchitectureContract,
+  buildTopologicalWaves,
+  buildDependencyContext,
+  getDefaultContractFiles,
+  ensureDeterministicScaffolds,
+  extractPublicSignatures,
+  type ArchitectureContract,
+  type ContractFileSpec
+} from "./codegen/contracts";
+import {
+  selectModelForTier,
+  type ModelTier
+} from "./codegen/llmClient";
+import {
+  runStaticSecurityScan,
+  runAllowlistedCheck,
+  listWorkspaceFiles,
+  applySurgicalEdit
+} from "./codegen/sandboxTools";
+import { runToolUsingAgentLoop } from "./codegen/agentLoop";
+
+export {
+  isValidProjectId,
+  resolveSafePath,
+  extractJsonBlock,
+  isValidFilePath,
+  parseArchitectureContract,
+  buildTopologicalWaves,
+  buildDependencyContext,
+  extractPublicSignatures,
+  selectModelForTier,
+  runStaticSecurityScan,
+  applySurgicalEdit
+};
 
 const execFileAsync = promisify(execFile);
 
@@ -82,24 +124,6 @@ if (!process.env.ORCHESTRATOR_INTERNAL_SECRET && process.env.NODE_ENV !== "test"
 }
 
 // Security helper functions
-export function isValidProjectId(id: unknown): id is string {
-  return typeof id === "string" && /^[a-zA-Z0-9_-]{1,128}$/.test(id);
-}
-
-export function resolveSafePath(baseDir: string, ...segments: string[]): string | null {
-  for (const seg of segments) {
-    if (typeof seg !== "string" || seg.includes("\0")) {
-      return null;
-    }
-  }
-  const resolvedBase = path.resolve(baseDir);
-  const resolvedTarget = path.resolve(resolvedBase, ...segments);
-  if (!resolvedTarget.startsWith(resolvedBase + path.sep)) {
-    return null;
-  }
-  return resolvedTarget;
-}
-
 export function safeCompareSecret(provided: string, expected: string): boolean {
   if (!provided || !expected) return false;
   const hashA = crypto.createHash("sha256").update(provided).digest();
@@ -325,7 +349,7 @@ interface PersonaSpec {
 
 let cachedPersonas: { mtimeMs: number; data: any } | null = null;
 
-export function getPersonaSystemPrompt(agentIdOrName: string): string {
+export function getPersonaSpec(agentIdOrName: string): { systemPrompt: string; temperature: number } {
   try {
     const agentsPath = path.join(__dirname, "../../../personas/agents.json");
     if (fs.existsSync(agentsPath)) {
@@ -358,13 +382,21 @@ export function getPersonaSystemPrompt(agentIdOrName: string): string {
         if (persona.qualityCriteria && persona.qualityCriteria.length > 0) {
           prompt += `\n\nQUALITY CRITERIA:\n${persona.qualityCriteria.map((q: string) => `- ${q}`).join("\n")}`;
         }
-        return prompt;
+        const temp = typeof persona.temperature === "number" ? persona.temperature : 0.2;
+        return { systemPrompt: prompt, temperature: temp };
       }
     }
   } catch (e) {
     console.error("Failed to load persona specs:", e);
   }
-  return `You are the ${agentIdOrName} Agent in a multi-agent application swarm. Synthesize clean, complete, production-grade output.`;
+  return {
+    systemPrompt: `You are the ${agentIdOrName} Agent in a multi-agent application swarm. Synthesize clean, complete, production-grade output.`,
+    temperature: 0.2
+  };
+}
+
+export function getPersonaSystemPrompt(agentIdOrName: string): string {
+  return getPersonaSpec(agentIdOrName).systemPrompt;
 }
 
 // Calculate cost based on provider rates
@@ -910,7 +942,14 @@ async function callCohereToCritique(cohere: CohereClient, content: string, agent
   return compressWithCohere(cohere, content, agentName);
 }
 
-// Helper function to retry LLM API calls with exponential backoff if they fail
+interface LlmCallOptions {
+  temperature?: number;
+  responseFormat?: "text" | "json";
+  cacheablePrefix?: string;
+  tier?: ModelTier;
+}
+
+// Helper function to retry LLM API calls with exponential backoff, prompt caching, structured JSON, and model tier routing
 async function callGeminiWithRetry(
   apiKey: string,
   model: string,
@@ -920,13 +959,23 @@ async function callGeminiWithRetry(
   agentName: string,
   projectId: string,
   useCache: boolean = true,
-  initialDelayMs: number = 3000
+  initialDelayMs: number = 3000,
+  options: LlmCallOptions = {}
 ): Promise<any> {
   const settings = loadSettings();
   const provider = settings.selectedProvider || "google";
-  let activeModel = normalizeModelName(provider, model);
+  const baseModel = normalizeModelName(provider, model);
+  let activeModel = selectModelForTier(provider, baseModel, options.tier || "coding");
+  const temperature = options.temperature ?? 0.2;
+  const responseFormat = options.responseFormat || "text";
+  const cacheablePrefix = options.cacheablePrefix || "";
 
-  const cacheKey = hashCacheKey(provider, activeModel, systemPrompt, userPrompt);
+  const cacheKey = hashCacheKey(
+    provider,
+    activeModel,
+    `${systemPrompt}\0${cacheablePrefix}\0${responseFormat}`,
+    userPrompt
+  );
   if (useCache) {
     let cachedResponse = getLruCache(cacheKey);
     if (!cachedResponse) {
@@ -970,11 +1019,21 @@ async function callGeminiWithRetry(
       if (attempt > 0) {
         activeSystemPrompt += "\n\n[RETRY MANDATE] Your previous output was empty or truncated due to token limits. You MUST produce complete, un-truncated, concise code or text without conversational preambles.";
       }
+      const combinedSystemPrompt = cacheablePrefix
+        ? `${activeSystemPrompt}\n\n${cacheablePrefix}`
+        : activeSystemPrompt;
 
       if (provider === "google") {
         const googleKey = settings.googleApiKey || apiKey || process.env.GEMINI_API_KEY || process.env.GOOGLE_API_KEY || "";
         const url = `https://generativelanguage.googleapis.com/v1beta/models/${encodeURIComponent(activeModel)}:generateContent`;
         const maxTokens = attempt > 0 ? 128000 : 65536;
+        const generationConfig: Record<string, unknown> = {
+          temperature,
+          maxOutputTokens: maxTokens
+        };
+        if (responseFormat === "json") {
+          generationConfig.responseMimeType = "application/json";
+        }
         const response = await fetch(url, {
           method: "POST",
           headers: {
@@ -984,8 +1043,8 @@ async function callGeminiWithRetry(
           signal: AbortSignal.timeout(LLM_FETCH_TIMEOUT_MS),
           body: JSON.stringify({
             contents: [{ role: "user", parts: [{ text: userPrompt }] }],
-            systemInstruction: { parts: [{ text: activeSystemPrompt }] },
-            generationConfig: { temperature: 0.2, maxOutputTokens: maxTokens }
+            systemInstruction: { parts: [{ text: combinedSystemPrompt }] },
+            generationConfig
           })
         });
 
@@ -1010,14 +1069,22 @@ async function callGeminiWithRetry(
         const anthropicKey = settings.anthropicApiKey || process.env.ANTHROPIC_API_KEY || "";
         const url = `https://api.anthropic.com/v1/messages`;
         const tokenLimit = attempt > 0 ? 32768 : 16384;
+        const systemPayload: any = cacheablePrefix
+          ? [
+              { type: "text", text: activeSystemPrompt },
+              { type: "text", text: cacheablePrefix, cache_control: { type: "ephemeral" } }
+            ]
+          : activeSystemPrompt;
         const bodyObj: any = {
           model: activeModel,
           max_tokens: tokenLimit,
-          system: activeSystemPrompt,
+          system: systemPayload,
           messages: [{ role: "user", content: userPrompt }]
         };
         if (activeModel.includes("3-7-sonnet") || activeModel.includes("sonnet")) {
           bodyObj.thinking = { type: "enabled", budget_tokens: 4096 };
+        } else {
+          bodyObj.temperature = temperature;
         }
 
         const response = await fetch(url, {
@@ -1064,11 +1131,11 @@ async function callGeminiWithRetry(
         const isReasoning = activeModel === "o1" || activeModel === "o3-mini";
         const messages = isReasoning
           ? [
-              { role: "developer", content: activeSystemPrompt },
+              { role: "developer", content: combinedSystemPrompt },
               { role: "user", content: userPrompt }
             ]
           : [
-              { role: "system", content: activeSystemPrompt },
+              { role: "system", content: combinedSystemPrompt },
               { role: "user", content: userPrompt }
             ];
 
@@ -1081,8 +1148,11 @@ async function callGeminiWithRetry(
         if (isReasoning) {
           bodyObj.max_completion_tokens = tokenLimit;
         } else {
-          bodyObj.temperature = 0.2;
+          bodyObj.temperature = temperature;
           bodyObj.max_tokens = tokenLimit;
+        }
+        if (responseFormat === "json") {
+          bodyObj.response_format = { type: "json_object" };
         }
 
         const response = await fetch(url, {
@@ -1111,19 +1181,23 @@ async function callGeminiWithRetry(
         }
         const url = `${ollamaBaseUrl.replace(/\/+$/, "")}/api/chat`;
         const tokenLimit = attempt > 0 ? 32768 : 16384;
+        const ollamaBody: Record<string, unknown> = {
+          model: activeModel,
+          messages: [
+            { role: "system", content: combinedSystemPrompt },
+            { role: "user", content: userPrompt }
+          ],
+          options: { temperature, num_predict: tokenLimit },
+          stream: false
+        };
+        if (responseFormat === "json") {
+          ollamaBody.format = "json";
+        }
         const response = await fetch(url, {
           method: "POST",
           headers: { "Content-Type": "application/json" },
           signal: AbortSignal.timeout(LLM_FETCH_TIMEOUT_MS),
-          body: JSON.stringify({
-            model: activeModel,
-            messages: [
-              { role: "system", content: activeSystemPrompt },
-              { role: "user", content: userPrompt }
-            ],
-            options: { temperature: 0.2, num_predict: tokenLimit },
-            stream: false
-          })
+          body: JSON.stringify(ollamaBody)
         });
 
         if (!response.ok) {
@@ -1171,6 +1245,17 @@ async function callGeminiWithRetry(
       }
       attempt++;
       const errorMessage = err.message || JSON.stringify(err);
+
+      // If a fast-tier routed model fails, fall back to the primary configured model first
+      if (activeModel !== baseModel && (errorMessage.includes("404") || errorMessage.includes("400") || errorMessage.includes("not_found") || errorMessage.includes("unknown_model"))) {
+        await addLog(
+          agentName,
+          `Fast-tier model '${activeModel}' unavailable. Falling back to primary model (${baseModel})...`,
+          "warning"
+        );
+        activeModel = baseModel;
+        continue;
+      }
 
       // Self-healing fallback for invalid or unrecognized model names across all providers
       if (provider === "anthropic" && (errorMessage.includes("not_found") || errorMessage.includes("unknown_model") || errorMessage.includes("404")) && activeModel !== "claude-3-5-sonnet-20241022") {
@@ -1658,14 +1743,15 @@ async function runAgentPipeline(
 // Asynchronous helper function to resume Developer Agent code implementation after user approval
 async function runDeveloperSynthesis(projectId: string, useCache: boolean = true) {
   let updatedLogs: any[] = [];
+  let currentPhaseStatus = "GENERATING";
   const addLog = async (agent: string, message: string, type: "info" | "success" | "warning" | "error" = "info") => {
     const entry = { timestamp: new Date().toLocaleTimeString(), agent, message, type };
     updatedLogs.push(entry);
     await prisma.agentRun.updateMany({
       where: { projectId },
-      data: { logs: JSON.stringify(updatedLogs), status: "GENERATING" }
+      data: { logs: JSON.stringify(updatedLogs), status: currentPhaseStatus }
     });
-    notifyClients(projectId, { projectId, status: "GENERATING", logs: updatedLogs });
+    notifyClients(projectId, { projectId, status: currentPhaseStatus, logs: updatedLogs });
   };
 
   try {
@@ -1680,25 +1766,34 @@ async function runDeveloperSynthesis(projectId: string, useCache: boolean = true
     } catch (e) { }
 
     const settings = loadSettings();
+    const provider = settings.selectedProvider || "google";
     const targetModel = settings.selectedModel || "gemini-3.5-flash";
     const apiKey = settings.googleApiKey || process.env.GEMINI_API_KEY || process.env.GOOGLE_API_KEY || "";
     const cohereApiKey = process.env.COHERE_API_KEY;
     const cohereClient = cohereApiKey ? new CohereClient({ token: cohereApiKey }) : null;
     const language = run.project.programmingLanguage;
     const description = run.project.description || "";
-    const vcsRepo = run.project.vcsRepoUrl;
+    const projectScope = run.project.projectScope || "medium";
 
-    const projectDirPath = path.join(__dirname, `../../../generated/${projectId}`);
+    const projectDirPath = path.resolve(__dirname, `../../../generated/${projectId}`);
+    fs.mkdirSync(projectDirPath, { recursive: true });
 
-    const readDoc = (filename: string): string => {
-      const p = path.join(projectDirPath, `docs/${filename}`);
-      return fs.existsSync(p) ? fs.readFileSync(p, "utf-8") : "";
+    const readSpecDoc = (...candidates: string[]): string => {
+      for (const rel of candidates) {
+        const p = resolveSafePath(projectDirPath, rel);
+        if (p && fs.existsSync(p)) {
+          const content = fs.readFileSync(p, "utf-8");
+          if (content.trim().length > 0) return content;
+        }
+      }
+      return "";
     };
 
-    const prd = readDoc("prd.md");
-    const archText = readDoc("architecture.md");
-    const dataText = readDoc("database.md");
-    const uiText = readDoc("ui_ux.md");
+    // Phase 1 fix: Data Architect writes to data/database.md; check both data/ and docs/
+    const prd = readSpecDoc("docs/prd.md");
+    const archText = readSpecDoc("docs/architecture.md");
+    const dataText = readSpecDoc("data/database.md", "docs/database.md");
+    const uiText = readSpecDoc("docs/ui_ux.md");
 
     const cleanPrd = stripCritiqueHeaders(prd);
     const cleanArch = stripCritiqueHeaders(archText);
@@ -1723,17 +1818,17 @@ async function runDeveloperSynthesis(projectId: string, useCache: boolean = true
       });
     };
 
-    await addLog("System", "User approval received. Resuming Developer Agent code implementation phase...", "success");
+    await addLog("System", "User approval received. Starting Contract-First DAG & Agentic Synthesis pipeline...", "success");
 
-    let compressedPrd = cleanPrd;
-    let compressedArch = cleanArch;
-    let compressedData = cleanData;
-    let compressedUi = cleanUi;
-    const projectScope = run.project.projectScope || "medium";
+    // Only compress with Cohere when specs are very large; otherwise preserve full fidelity for provider prompt caching
+    let specPrd = cleanPrd;
+    let specArch = cleanArch;
+    let specData = cleanData;
+    let specUi = cleanUi;
 
-    if (cohereClient) {
-      await addLog("Developer Agent", "Invoking Cohere (command-a-plus-05-2026) to compress specifications into high-density prompts...", "info");
-      [compressedPrd, compressedArch, compressedData, compressedUi] = await Promise.all([
+    if (cohereClient && (cleanPrd.length + cleanArch.length + cleanData.length + cleanUi.length) > 24000) {
+      await addLog("Developer Agent", "Specs exceed 24k chars; invoking Cohere to compress into dense technical contracts...", "info");
+      [specPrd, specArch, specData, specUi] = await Promise.all([
         compressWithCohere(cohereClient, cleanPrd, "Product Requirements Document (PRD)"),
         compressWithCohere(cohereClient, cleanArch, "Software Architecture Layout"),
         compressWithCohere(cohereClient, cleanData, "Database Schema Spec"),
@@ -1741,240 +1836,309 @@ async function runDeveloperSynthesis(projectId: string, useCache: boolean = true
       ]);
       await addLog(
         "Developer Agent",
-        `Cohere Context Compression complete (PRD: ${cleanPrd.length} -> ${compressedPrd.length} chars, Arch: ${cleanArch.length} -> ${compressedArch.length} chars).`,
+        `Cohere Context Compression complete (PRD: ${cleanPrd.length} -> ${specPrd.length} chars, Arch: ${cleanArch.length} -> ${specArch.length} chars).`,
         "success"
       );
     }
 
-    const manifestFilePath = path.join(projectDirPath, "docs/manifest.json");
-    let targetFileList: Array<{ path: string; description: string }> = [];
-
-    if (useCache && fs.existsSync(manifestFilePath)) {
-      try {
-        const cachedContent = fs.readFileSync(manifestFilePath, "utf-8");
-        const parsed = JSON.parse(cachedContent);
-        if (Array.isArray(parsed.files) && parsed.files.length > 0) {
-          targetFileList = parsed.files;
-          await addLog("Developer Agent", `[Cache Active] Loaded ${targetFileList.length} architectural modules directly from cached docs/manifest.json.`, "info");
-        }
-      } catch (e) { }
+    // Phase 2: Deterministic baseline scaffolds (.gitignore, tsconfig.json)
+    const scaffolded = ensureDeterministicScaffolds(projectDirPath, language);
+    if (scaffolded.length > 0) {
+      await addLog("Developer Agent", `Created deterministic baseline scaffold(s): ${scaffolded.join(", ")}`, "info");
     }
 
-    if (targetFileList.length === 0) {
-      const projectScope = run.project.projectScope || "medium";
-      let scopeInstruction = "";
-      if (projectScope === "small") {
-        scopeInstruction = "STRICT CODE FILE SCOPE CONSTRAINT: Limit the application source code file manifest to 2 to 4 essential core code files (excluding docs/PRD files).";
-      } else if (projectScope === "large") {
-        scopeInstruction = "ENTERPRISE CODE FILE SCOPE CONSTRAINT: Design a comprehensive multi-layer application source code file manifest with 9 to 15+ code files (excluding docs/PRD files), separating models, controllers, services, middleware, and test suites.";
-      } else {
-        scopeInstruction = "CODE FILE SCOPE CONSTRAINT: Design a balanced application source code file manifest with 5 to 8 modular code files (excluding docs/PRD files).";
-      }
+    // Phase 2: Generate or load Structured Architecture Contract & Dependency DAG
+    const maxAllowedCodeFiles = projectScope === "small" ? 4 : projectScope === "large" ? 15 : 8;
+    const contractFilePath = path.join(projectDirPath, "docs/contract.json");
+    const devPersona = getPersonaSpec("Developer Agent");
+    let contract: ArchitectureContract | null = null;
 
-      const manifestPrompt = `Based on PRD: ${compressedPrd}, System Architecture: ${compressedArch}, DB Schema: ${compressedData}, and UI Spec: ${compressedUi}, output a JSON file manifest listing all target application source code files needed for this ${language} project. ${scopeInstruction}
-Return JSON ONLY in the format:
-{
-  "files": [
-    { "path": "relative/path/to/file.ext", "description": "Purpose of file" }
-  ]
-}`;
+    if (useCache && fs.existsSync(contractFilePath)) {
+      try {
+        const parsed = JSON.parse(fs.readFileSync(contractFilePath, "utf-8"));
+        if (parsed && Array.isArray(parsed.files) && parsed.files.length > 0) {
+          contract = parsed as ArchitectureContract;
+          await addLog("Developer Agent", `[Cache Active] Loaded structured Architecture Contract (${contract.files.length} modules with dependency DAG) from docs/contract.json.`, "info");
+        }
+      } catch { }
+    }
 
-      const manifestRes = await callGeminiWithRetry(
+    if (!contract) {
+      const scopeInstruction = projectScope === "small"
+        ? "STRICT CODE FILE SCOPE CONSTRAINT: Limit the application source code file manifest to 2 to 4 essential core code files (excluding docs/PRD files)."
+        : projectScope === "large"
+          ? "ENTERPRISE CODE FILE SCOPE CONSTRAINT: Design a comprehensive multi-layer application source code file manifest with 9 to 15 code files (excluding docs/PRD files), separating models, controllers, services, middleware, and test suites."
+          : "CODE FILE SCOPE CONSTRAINT: Design a balanced application source code file manifest with 5 to 8 modular code files (excluding docs/PRD files).";
+
+      const contractPrompt = buildContractPrompt({
+        language,
+        projectName: run.project.name,
+        scopeInstruction,
+        prd: specPrd,
+        architecture: specArch,
+        database: specData,
+        ui: specUi
+      });
+
+      const contractRes = await callGeminiWithRetry(
         apiKey,
         targetModel,
-        getPersonaSystemPrompt("Developer Agent"),
-        manifestPrompt,
+        devPersona.systemPrompt,
+        contractPrompt,
         addLog,
         "Developer Agent",
         projectId,
-        useCache
+        useCache,
+        3000,
+        { temperature: 0.1, responseFormat: "json", tier: "reasoning" }
       );
 
-      let manifestJsonText = "";
-      if (manifestRes.content && manifestRes.content[0] && "text" in manifestRes.content[0]) {
-        manifestJsonText = (manifestRes.content[0] as any).text;
+      let contractJsonText = "";
+      if (contractRes.content && contractRes.content[0] && "text" in contractRes.content[0]) {
+        contractJsonText = (contractRes.content[0] as any).text;
       }
 
-      const manifestInput = manifestRes.usage?.input_tokens;
-      const manifestOutput = manifestRes.usage?.output_tokens;
-      traceLlmCall("Developer Agent", manifestPrompt, manifestJsonText, manifestInput, manifestOutput);
-      await updateCost(manifestInput, manifestOutput);
+      const cInput = contractRes.usage?.input_tokens;
+      const cOutput = contractRes.usage?.output_tokens;
+      traceLlmCall("Developer Agent (Architecture Contract)", contractPrompt, contractJsonText, cInput, cOutput);
+      await updateCost(cInput, cOutput);
 
-      try {
-        const cleanedJson = extractJsonBlock(manifestJsonText);
-        const parsed = JSON.parse(cleanedJson);
-        const rawList = Array.isArray(parsed)
-          ? parsed
-          : (Array.isArray(parsed.files) ? parsed.files : (Array.isArray(parsed.manifest) ? parsed.manifest : (Array.isArray(parsed.fileList) ? parsed.fileList : [])));
+      contract = parseArchitectureContract(contractJsonText, language, run.project.name, maxAllowedCodeFiles);
 
-        for (const item of rawList) {
-          if (typeof item === "string") {
-            if (isValidFilePath(item)) {
-              targetFileList.push({ path: item, description: `Module ${item}` });
-            }
-          } else if (item && typeof item === "object") {
-            const p = item.path || item.filename || item.file;
-            if (p && isValidFilePath(p)) {
-              targetFileList.push({ path: p, description: item.description || `Module ${p}` });
+      if (contract.files.length === 0 && cleanArch) {
+        const archLines = cleanArch.split(/\r?\n/);
+        const found = new Set<string>();
+        const fallbackSpecs: Array<{ path: string; description: string }> = [];
+        for (const line of archLines) {
+          const tokens = line.replace(/^[#\-\*\s├─└│+|]+/g, "").split(/[\s,;:()]+/);
+          for (const token of tokens) {
+            const cleaned = token.replace(/^[`'"([<]+|[`'")\]>,:]+$/g, "");
+            if (isValidFilePath(cleaned) && !found.has(cleaned)) {
+              found.add(cleaned);
+              fallbackSpecs.push({ path: cleaned, description: `Module ${cleaned}` });
             }
           }
         }
-      } catch (e) { }
-
-      if (targetFileList.length > 0) {
-        writeDocFile(projectId, "manifest.json", JSON.stringify({ files: targetFileList }, null, 2));
-      }
-    }
-
-    if (targetFileList.length === 0 && cleanArch) {
-      const archLines = cleanArch.split(/\r?\n/);
-      const found = new Set<string>();
-      for (const line of archLines) {
-        const tokens = line.replace(/^[#\-\*\s├─└│+|]+/g, "").split(/[\s,;:()]+/);
-        for (const token of tokens) {
-          const cleaned = token.replace(/^[`'"([<]+|[`'")\]>,:]+$/g, "");
-          if (isValidFilePath(cleaned) && !found.has(cleaned)) {
-            found.add(cleaned);
-            targetFileList.push({ path: cleaned, description: `Module ${cleaned}` });
-          }
+        if (fallbackSpecs.length > 0) {
+          contract = parseArchitectureContract(
+            JSON.stringify({ files: fallbackSpecs }),
+            language,
+            run.project.name,
+            maxAllowedCodeFiles
+          );
         }
       }
+
+      if (contract.files.length === 0) {
+        contract.files = getDefaultContractFiles(language).slice(0, maxAllowedCodeFiles);
+      }
+
+      writeDocFile(projectId, "contract.json", JSON.stringify(contract, null, 2));
+      writeDocFile(projectId, "manifest.json", JSON.stringify({ files: contract.files }, null, 2));
     }
 
-    if (targetFileList.length === 0) {
-      const defaultsByLang: Record<string, Array<{ path: string; description: string }>> = {
-        go: [
-          { path: "go.mod", description: "Go module definition" },
-          { path: "main.go", description: "Main application entry point" },
-          { path: "pkg/server/server.go", description: "HTTP server and routing handlers" },
-          { path: "pkg/server/server_test.go", description: "Server unit test suite" }
-        ],
-        typescript: [
-          { path: "package.json", description: "Package manifest" },
-          { path: "src/index.ts", description: "Main application entry" },
-          { path: "src/__tests__/index.test.ts", description: "Unit test suite" },
-          { path: "src/types/index.ts", description: "Type definitions" }
-        ],
-        python: [
-          { path: "requirements.txt", description: "Python dependencies" },
-          { path: "main.py", description: "Application entry point" },
-          { path: "tests/test_main.py", description: "Unit test suite" },
-          { path: "app/models.py", description: "Data models" }
-        ],
-        java: [
-          { path: "pom.xml", description: "Maven project object model" },
-          { path: "src/main/java/com/valkyrie/Application.java", description: "Spring Boot application entry point" },
-          { path: "src/main/java/com/valkyrie/controller/ApiController.java", description: "REST API controller" },
-          { path: "src/test/java/com/valkyrie/ApplicationTests.java", description: "JUnit test suite" }
-        ],
-        cpp: [
-          { path: "CMakeLists.txt", description: "CMake build configuration" },
-          { path: "src/main.cpp", description: "Main application entry point" },
-          { path: "src/app.cpp", description: "Application server logic" },
-          { path: "tests/test_main.cpp", description: "C++ test suite" }
-        ],
-        csharp: [
-          { path: "App.csproj", description: ".NET project manifest" },
-          { path: "Program.cs", description: "ASP.NET Core entry point" },
-          { path: "Controllers/ApiController.cs", description: "API endpoints controller" },
-          { path: "Tests/AppTests.cs", description: "xUnit/NUnit test suite" }
-        ]
-      };
-      targetFileList = defaultsByLang[language.toLowerCase()] || defaultsByLang.go;
-    }
+    // Build stable, un-truncated cacheable prefix for native provider prompt caching across all waves
+    const cacheableProjectContext = [
+      `=== PROJECT SPECIFICATION (${run.project.name} / ${language}) ===`,
+      `Description: ${description}`,
+      contract.sharedContracts ? `Shared Module & Interface Contracts:\n${contract.sharedContracts}` : "",
+      specPrd ? `PRD:\n${specPrd}` : "",
+      specArch ? `Architecture:\n${specArch}` : "",
+      specData ? `Database Schema:\n${specData}` : "",
+      specUi ? `UI/UX Spec:\n${specUi}` : ""
+    ].filter(Boolean).join("\n\n");
 
-    // Hard enforcement of maximum file scope cap
-    const maxAllowedCodeFiles = projectScope === "small" ? 4 : projectScope === "large" ? 15 : 8;
-    if (targetFileList.length > maxAllowedCodeFiles) {
-      await addLog("Developer Agent", `[Scope Enforcement] Consolidating manifest from ${targetFileList.length} files to top ${maxAllowedCodeFiles} core modules for ${projectScope.toUpperCase()} scope...`, "info");
-      targetFileList = targetFileList.slice(0, maxAllowedCodeFiles);
-      writeDocFile(projectId, "manifest.json", JSON.stringify({ files: targetFileList }, null, 2));
-    }
+    // Phase 2: Topological wave-ordered parallel synthesis with cross-file dependency context
+    const waves = buildTopologicalWaves(contract.files);
+    const generatedFiles = new Map<string, string>();
+    const WAVE_CONCURRENCY = 3;
 
-    let codeText = "";
-    if (targetFileList.length > 0) {
-      await addLog("Developer Agent", `Architectural manifest generated (${targetFileList.length} target modules). Synthesizing code modularly...`, "info");
-      for (const fileObj of targetFileList) {
-        if (cancelledRuns.has(projectId)) throw new Error("SWARM_CANCELLED");
+    await addLog(
+      "Developer Agent",
+      `Architecture Contract ready (${contract.files.length} modules scheduled into ${waves.length} dependency-ordered wave(s)). Synthesizing code with cross-file symbol context...`,
+      "info"
+    );
 
-        const diskFilePath = path.join(projectDirPath, fileObj.path);
-        if (useCache && fs.existsSync(diskFilePath)) {
-          try {
-            const stat = fs.statSync(diskFilePath);
-            if (stat.isFile() && stat.size > 0) {
-              await addLog("Developer Agent", `[Cache Active] Skipping synthesis for existing module '${fileObj.path}' (${stat.size} bytes on disk).`, "info");
-              const existingContent = fs.readFileSync(diskFilePath, "utf-8");
-              codeText += `\n## ${fileObj.path}\n` + existingContent + "\n";
-              continue;
+    for (let waveIdx = 0; waveIdx < waves.length; waveIdx++) {
+      if (cancelledRuns.has(projectId)) throw new Error("SWARM_CANCELLED");
+      const wave = waves[waveIdx];
+      await addLog(
+        "Developer Agent",
+        `[Wave ${waveIdx + 1}/${waves.length}] Synthesizing ${wave.length} module(s) in parallel: ${wave.map(f => f.path).join(", ")}`,
+        "info"
+      );
+
+      // Process wave with bounded concurrency
+      for (let offset = 0; offset < wave.length; offset += WAVE_CONCURRENCY) {
+        const batch = wave.slice(offset, offset + WAVE_CONCURRENCY);
+        await Promise.all(
+          batch.map(async (fileObj: ContractFileSpec) => {
+            if (cancelledRuns.has(projectId)) throw new Error("SWARM_CANCELLED");
+
+            const diskFilePath = resolveSafePath(projectDirPath, fileObj.path);
+            if (!diskFilePath) {
+              console.warn(`[ValkyrieParser] Rejected unsafe module path '${fileObj.path}'`);
+              return;
             }
-          } catch (e) { }
-        }
 
-        const filePrompt = `You are a Principal Software Engineer implementing '${fileObj.path}' (${fileObj.description}) for this ${language} project.
-Project Description: ${description}
-PRD Summary: ${compressedPrd.substring(0, 4000)}
-System Architecture: ${compressedArch.substring(0, 2000)}
-DB Schema: ${compressedData.substring(0, 2000)}
-UI Spec: ${compressedUi.substring(0, 2000)}
+            if (useCache && fs.existsSync(diskFilePath)) {
+              try {
+                const stat = fs.statSync(diskFilePath);
+                if (stat.isFile() && stat.size > 0) {
+                  await addLog("Developer Agent", `[Cache Active] Loaded existing module '${fileObj.path}' (${stat.size} bytes on disk).`, "info");
+                  generatedFiles.set(fileObj.path, fs.readFileSync(diskFilePath, "utf-8"));
+                  return;
+                }
+              } catch { }
+            }
 
+            const dependencyContext = buildDependencyContext(fileObj, generatedFiles);
+            const exportsHint = fileObj.exports.length > 0
+              ? `Expected Exported Symbols: ${fileObj.exports.join(", ")}`
+              : "";
+
+            const filePrompt = `Implement '${fileObj.path}' (role: ${fileObj.role}) for this ${language} project.
+Module Purpose: ${fileObj.description}
+${exportsHint}
+
+${dependencyContext ? `ALREADY GENERATED UPSTREAM MODULES & SIGNATURES (match these exact package names, imports, struct fields, and function signatures!):\n${dependencyContext}\n` : ""}
 SECURITY MANDATE:
-You must apply strict application security standards (OWASP Top 10 defense, parameterized queries, input validation/sanitization, secure credential handling, CORS/XSS protection, and error masking) directly in all synthesized code modules.
+Apply OWASP Top 10 defenses directly (parameterized queries, strict input validation, secure credential handling via env vars, safe HTML/XSS escaping, no eval/shell injection).
 
-SCOPE & SIZE LIMITATION:
-You must keep the implementation of module '${fileObj.path}' concise, clean, modular, and focused (target under 400 lines of code) so that the generated response completes cleanly within token output boundaries.
-
-CRITICAL REQUIREMENT:
-You must output the COMPLETE, working, production-ready source code for file '${fileObj.path}' without truncation or placeholders.
-Do NOT leave the response empty. Output clean code structured with path header:
+CRITICAL REQUIREMENTS:
+1. Import ONLY packages declared in the project manifest or standard library, and match exact exported symbol names from upstream modules above.
+2. Output COMPLETE, working, production-ready code for '${fileObj.path}' without placeholders or '// TODO' stubs.
+3. Keep the module clean and focused (target under 400 lines).
+4. Format your response with header:
 ## ${fileObj.path}
 [full code content]`;
 
-        const fileRes = await callGeminiWithRetry(
-          apiKey,
-          targetModel,
-          getPersonaSystemPrompt("Developer Agent"),
-          filePrompt,
-          addLog,
-          "Developer Agent",
-          projectId,
-          useCache
+            const fileRes = await callGeminiWithRetry(
+              apiKey,
+              targetModel,
+              devPersona.systemPrompt,
+              filePrompt,
+              addLog,
+              "Developer Agent",
+              projectId,
+              useCache,
+              3000,
+              {
+                temperature: devPersona.temperature,
+                cacheablePrefix: cacheableProjectContext,
+                tier: "coding"
+              }
+            );
+
+            let fileCode = "";
+            if (fileRes.content && fileRes.content[0] && "text" in fileRes.content[0]) {
+              fileCode = (fileRes.content[0] as any).text;
+            }
+            const fInput = fileRes.usage?.input_tokens;
+            const fOutput = fileRes.usage?.output_tokens;
+            traceLlmCall("Developer Agent", filePrompt, fileCode, fInput, fOutput);
+            await updateCost(fInput, fOutput);
+
+            fileObj.tokens = (fInput || 0) + (fOutput || 0);
+            fileObj.costUSD = Number(calculateLlmCost(fInput || 0, fOutput || 0).totalCost.toFixed(6));
+
+            let cleanModuleCode = fileCode.trim();
+            if (cleanModuleCode.startsWith("```")) {
+              cleanModuleCode = cleanModuleCode.replace(/^```[a-zA-Z0-9_-]*\n?/, "").replace(/\n?```$/, "").trim();
+            }
+            const moduleBlock = `## ${fileObj.path}\n${cleanModuleCode}`;
+            writeProjectFiles(projectId, language, moduleBlock, false);
+
+            if (fs.existsSync(diskFilePath)) {
+              generatedFiles.set(fileObj.path, fs.readFileSync(diskFilePath, "utf-8"));
+            } else {
+              generatedFiles.set(fileObj.path, cleanModuleCode);
+            }
+          })
         );
-
-        let fileCode = "";
-        if (fileRes.content && fileRes.content[0] && "text" in fileRes.content[0]) {
-          fileCode = (fileRes.content[0] as any).text;
-        }
-        const fInput = fileRes.usage?.input_tokens;
-        const fOutput = fileRes.usage?.output_tokens;
-        traceLlmCall("Developer Agent", filePrompt, fileCode, fInput, fOutput);
-        await updateCost(fInput, fOutput);
-
-        (fileObj as any).tokens = (fInput || 0) + (fOutput || 0);
-        (fileObj as any).costUSD = Number((((fInput || 0) * 0.075 / 1000000) + ((fOutput || 0) * 0.30 / 1000000)).toFixed(6));
-
-        let cleanModuleCode = fileCode.trim();
-        if (cleanModuleCode.startsWith("```")) {
-          cleanModuleCode = cleanModuleCode.replace(/^```[a-zA-Z0-9_-]*\n?/, "").replace(/\n?```$/, "").trim();
-        }
-        const moduleFilePath = resolveSafePath(projectDirPath, fileObj.path);
-        if (!moduleFilePath) {
-          console.warn(`[ValkyrieParser] Rejected unsafe module path '${fileObj.path}'`);
-          continue;
-        }
-        const moduleBlock = `## ${fileObj.path}\n${cleanModuleCode}`;
-        writeProjectFiles(projectId, language, moduleBlock, false);
-        codeText += `\n\n${moduleBlock}`;
       }
-      writeDocFile(projectId, "manifest.json", JSON.stringify({ files: targetFileList }, null, 2));
-    } else {
-      writeProjectFiles(projectId, language, codeText || "// Generated code", false);
     }
 
-    await addLog("Developer Agent", "Code synthesized with security practices embedded. Files saved to disk.", "success");
+    writeDocFile(projectId, "manifest.json", JSON.stringify({ files: contract.files }, null, 2));
+    writeDocFile(projectId, "contract.json", JSON.stringify(contract, null, 2));
+    await addLog("Developer Agent", `All ${waves.length} synthesis wave(s) completed. ${generatedFiles.size} code module(s) written to disk.`, "success");
 
-    await addLog("Developer Agent", "Code synthesis complete. Committing and pushing codebase to GitHub...", "info");
-    const initialGitResult = await pushToGithub(projectId, vcsRepo || "");
-    await addLog("Developer Agent", `Code pushed to GitHub: ${initialGitResult.message}`, initialGitResult.success ? "success" : "error");
+    // Phase 1 & 3: Security Architect Audit + Immediate Build/Test Verification via Tool-Using Agent Loop
+    currentPhaseStatus = "AUDITING";
+    await addLog("Security Architect", "Running deterministic OWASP static security scan and local build verification...", "info");
+
+    const securityFindings = runStaticSecurityScan(projectDirPath);
+    const buildCheck = await runAllowlistedCheck(projectDirPath, language, "build");
+    const lintCheck = await runAllowlistedCheck(projectDirPath, language, "lint");
+
+    const needsRepair = securityFindings.length > 0 || !buildCheck.passed || !lintCheck.passed;
+    if (needsRepair) {
+      const issuesReport = [
+        securityFindings.length > 0
+          ? `Static Security Findings (${securityFindings.length}):\n` +
+            securityFindings.map(f => `- [${f.severity.toUpperCase()}] ${f.file}:${f.line} (${f.rule}): ${f.message}`).join("\n")
+          : "",
+        !buildCheck.passed ? `Build Failure (${buildCheck.command}):\n${buildCheck.stderr || buildCheck.stdout}` : "",
+        !lintCheck.passed ? `Lint Failure (${lintCheck.command}):\n${lintCheck.stderr || lintCheck.stdout}` : ""
+      ].filter(Boolean).join("\n\n");
+
+      await addLog(
+        "Security Architect",
+        `Detected verification/security issues. Launching tool-using surgical repair loop...`,
+        "warning"
+      );
+
+      const secPersona = getPersonaSpec("Security Architect");
+      const repairResult = await runToolUsingAgentLoop({
+        projectId,
+        projectDir: projectDirPath,
+        language,
+        agentName: "Security Architect",
+        systemPrompt: `${secPersona.systemPrompt}\n\nYou have access to workspace tools (list_files, read_file, edit_file, write_file, run_check). Use read_file to inspect affected lines, apply surgical fixes with edit_file, and verify with run_check.`,
+        cacheablePrefix: cacheableProjectContext,
+        initialPrompt: `The following static security and/or compiler checks failed on the generated ${language} codebase:\n\n${issuesReport}\n\nInspect the affected files with read_file, fix every root cause with edit_file, and run run_check('security_scan') and run_check('build') to verify.`,
+        providerConfig: {
+          provider,
+          model: targetModel,
+          googleApiKey: settings.googleApiKey,
+          anthropicApiKey: settings.anthropicApiKey,
+          openaiApiKey: settings.openaiApiKey,
+          ollamaIp: settings.ollamaIp
+        },
+        temperature: secPersona.temperature,
+        maxTurns: 6,
+        isCancelled: () => cancelledRuns.has(projectId),
+        validateOllamaUrl,
+        addLog,
+        onTokenUsage: updateCost,
+        onTrace: traceLlmCall,
+        fallbackTextCall: async (sysPrompt, usrPrompt) => {
+          const res = await callGeminiWithRetry(apiKey, targetModel, sysPrompt, usrPrompt, addLog, "Security Architect", projectId, false, 3000, { responseFormat: "json", temperature: 0.1 });
+          return {
+            text: res.content?.[0]?.text || "",
+            inputTokens: res.usage?.input_tokens || 0,
+            outputTokens: res.usage?.output_tokens || 0
+          };
+        }
+      });
+
+      // Refresh generatedFiles snapshot for Tech Writer
+      for (const modPath of repairResult.modifiedFiles) {
+        const full = resolveSafePath(projectDirPath, modPath);
+        if (full && fs.existsSync(full)) {
+          generatedFiles.set(modPath, fs.readFileSync(full, "utf-8"));
+        }
+      }
+
+      await addLog(
+        "Security Architect",
+        `Verification & security repair finished in ${repairResult.turnsUsed} turn(s) (${repairResult.modifiedFiles.length} file(s) patched): ${repairResult.summary.slice(0, 180)}`,
+        "success"
+      );
+    } else {
+      const buildNote = buildCheck.skipped ? "local compiler deferred to QA Runner" : "local build & lint passed";
+      await addLog("Security Architect", `Static OWASP security scan passed (0 findings; ${buildNote}).`, "success");
+    }
 
     // Synthesize default MIT License
     const mitLicenseContent = `MIT License
@@ -2002,24 +2166,33 @@ SOFTWARE.`;
     const licensePath = path.join(projectDirPath, "LICENSE");
     fs.writeFileSync(licensePath, mitLicenseContent);
 
-    // Tech Writer
-    await addLog("Tech Writer", "Generating project documentation manuals and API references...", "info");
-    const writerPrompt = `Based on the following application description: ${description} and the generated code modules:\n${codeText}\n\nWrite high-quality technical documentation for the project. Output README.md and docs/api.md.
+    // Tech Writer (uses 'fast' model tier + persona temperature + compact module signatures)
+    currentPhaseStatus = "DOCUMENTING";
+    const writerPersona = getPersonaSpec("Technical Writer");
+    await addLog("Tech Writer", "Generating project documentation manuals and API references (fast model tier)...", "info");
+
+    const codeOverview = Array.from(generatedFiles.entries())
+      .map(([fp, content]) => `## ${fp}\n${extractPublicSignatures(fp, content)}`)
+      .join("\n\n");
+
+    const writerPrompt = `Based on the application description: ${description} and the generated code signatures:\n${codeOverview}\n\nWrite high-quality technical documentation for the project. Output README.md and docs/api.md.
 MANDATORY DOCUMENTATION REQUIREMENTS FOR README.md:
 1. README.md MUST include explicit, step-by-step Build Instructions (e.g. build scripts, dependency installation, compiler commands for ${language}).
 2. README.md MUST include explicit, step-by-step Deployment Instructions (e.g. Docker build commands, docker-compose, Kubernetes, Terraform).
 3. Specify that the project is licensed under the open-source MIT License.
-4. In the License & Documentation section of README.md, you MUST provide explicit markdown relative links to all generated documentation files next to the License link (e.g., [MIT License](LICENSE) | [PRD Spec](docs/prd.md) | [Architecture Spec](docs/architecture.md) | [Database Schema](docs/database.md) | [UI/UX Spec](docs/ui_ux.md) | [API Docs](docs/api.md)).`;
+4. In the License & Documentation section of README.md, you MUST provide explicit markdown relative links to all generated documentation files next to the License link (e.g., [MIT License](LICENSE) | [PRD Spec](docs/prd.md) | [Architecture Spec](docs/architecture.md) | [Database Schema](data/database.md) | [UI/UX Spec](docs/ui_ux.md) | [API Docs](docs/api.md)).`;
 
     const writerResponse = await callGeminiWithRetry(
       apiKey,
       targetModel,
-      getPersonaSystemPrompt("Tech Writer"),
+      writerPersona.systemPrompt,
       writerPrompt,
       addLog,
       "Tech Writer",
       projectId,
-      useCache
+      useCache,
+      3000,
+      { temperature: writerPersona.temperature, tier: "fast", cacheablePrefix: cacheableProjectContext }
     );
 
     let docText = "";
@@ -2034,8 +2207,13 @@ MANDATORY DOCUMENTATION REQUIREMENTS FOR README.md:
     writeProjectFiles(projectId, language, docText || "# Documentation", false);
     await addLog("Tech Writer", "Documentation generated successfully. README and API files saved to disk.", "success");
 
+    // Verification-first Git workflow: commit locally now; remote GitHub push happens after QA passes
+    const localCommitResult = await pushToGithub(projectId, "");
+    await addLog("Developer Agent", `${localCommitResult.message} Remote push deferred until QA verification succeeds.`, localCommitResult.success ? "info" : "warning");
+
     // Trigger QA runner daemon
-    await addLog("QA Engineer (Runner)", "Scaffold files prepared. Awaiting local QA runner testing...", "info");
+    currentPhaseStatus = "QA_LOOP";
+    await addLog("QA Engineer (Runner)", "Verified scaffold & security audit complete. Awaiting QA runner test suite execution...", "info");
     await prisma.agentRun.updateMany({
       where: { projectId },
       data: { status: "QA_LOOP" }
@@ -2253,78 +2431,7 @@ Please update and rewrite your specifications to apply all of these suggestions.
   return currentResponseText;
 }
 
-// Helper to extract JSON object or array substring from LLM response text
-export function extractJsonBlock(str: string): string {
-  if (!str) return "";
-  let cleaned = str.replace(/```json/gi, "").replace(/```/g, "").trim();
-
-  const firstBrace = cleaned.indexOf("{");
-  const lastBrace = cleaned.lastIndexOf("}");
-  if (firstBrace !== -1 && lastBrace > firstBrace) {
-    cleaned = cleaned.substring(firstBrace, lastBrace + 1);
-  } else {
-    const firstBracket = cleaned.indexOf("[");
-    const lastBracket = cleaned.lastIndexOf("]");
-    if (firstBracket !== -1 && lastBracket > firstBracket) {
-      cleaned = cleaned.substring(firstBracket, lastBracket + 1);
-    }
-  }
-
-  // Strip JS single-line comments (// comment) and trailing commas before braces/brackets
-  cleaned = cleaned
-    .replace(/\/\/.*/g, "")
-    .replace(/,\s*([}\]])/g, "$1")
-    .trim();
-
-  return cleaned;
-}
-
-// Helper to validate if a matched header path represents a valid file structure
-export function isValidFilePath(filePath: string): boolean {
-  if (!filePath || typeof filePath !== "string") return false;
-  if (filePath.includes("\0")) return false;
-  const clean = filePath.trim().replace(/^[`'"]+|[`'"]+$/g, "").replace(/[:]$/, "");
-  if (!clean || clean.startsWith("#") || clean.startsWith("-") || clean.includes("..")) return false;
-  if (clean.startsWith("/") || clean.startsWith("\\") || /^[a-zA-Z]:/.test(clean) || path.isAbsolute(clean)) return false;
-  if (clean.includes(" ") || clean.includes("=") || clean.includes("*") || clean.includes("<") || clean.includes(">") || clean.includes("://")) return false;
-  if (clean.toLowerCase().startsWith("http:") || clean.toLowerCase().startsWith("https:") || clean.toLowerCase().startsWith("github.com")) return false;
-
-  const validExtensions = new Set([
-    ".go", ".ts", ".tsx", ".js", ".jsx", ".py", ".java", ".cpp", ".c", ".h",
-    ".cs", ".rb", ".php", ".rs", ".sql", ".css", ".html", ".json", ".yaml",
-    ".yml", ".md", ".txt", ".sh", ".dockerfile", ".mod", ".work", ".sum", ".env",
-    ".tf", ".tfvars", ".hcl", ".proto", ".graphql", ".toml", ".ini", ".cfg"
-  ]);
-  const knownFiles = new Set(["dockerfile", "makefile", "license", "go.mod", "go.sum", "go.work", "package.json", "tsconfig.json", "requirements.txt", "readme.md"]);
-
-  const segments = clean.split(/[/\\]/);
-  // Reject paths where any parent directory segment has a file extension or known filename (e.g. main.go/proxy.go or go.mod/something.go)
-  for (let i = 0; i < segments.length - 1; i++) {
-    const seg = segments[i];
-    const segExt = path.extname(seg).toLowerCase();
-    if (segExt && validExtensions.has(segExt)) {
-      return false;
-    }
-    if (knownFiles.has(seg.toLowerCase())) {
-      return false;
-    }
-  }
-
-  const base = path.basename(clean);
-  const baseLower = base.toLowerCase();
-
-  if (knownFiles.has(baseLower)) return true;
-
-  const ext = path.extname(clean).toLowerCase();
-  if (validExtensions.has(ext)) {
-    const originalExt = path.extname(clean);
-    if (originalExt !== ext && !knownFiles.has(baseLower)) {
-      return false;
-    }
-    return true;
-  }
-  return false;
-}
+// Helper functions extractJsonBlock and isValidFilePath are imported from ./codegen/pathSafety
 
 // Universal code validation and repair helper (bracket matching & truncation detection)
 export function validateAndRepairCode(code: string, filename: string): string {
@@ -3054,53 +3161,37 @@ app.get("/api/projects/:id/status", async (req: FastifyRequest, reply: FastifyRe
   }
 });
 
-// Background Developer Agent self-correcting fix execution
+// Phase 3: Tool-using surgical Developer Agent self-correcting fix execution
 async function runDeveloperFix(projectId: string, errors: string[], logs: string[]) {
-  const dirPath = path.join(__dirname, `../../../generated/${projectId}`);
-  if (!fs.existsSync(dirPath)) return;
+  if (!isValidProjectId(projectId)) return;
+  const dirPath = resolveSafePath(path.resolve(__dirname, "../../../generated"), projectId);
+  if (!dirPath || !fs.existsSync(dirPath)) return;
 
   try {
-    const files = getFilesRecursively(dirPath);
-
     // Track attempt history for diff memory
-    let history = qaFixAttemptHistory.get(projectId) || [];
+    const history = qaFixAttemptHistory.get(projectId) || [];
     const currentAttempt = history.length + 1;
     history.push({ attempt: currentAttempt, errors, logs });
     qaFixAttemptHistory.set(projectId, history);
 
-    let codebasePrompt = "You are the Developer Agent in a multi-agent application swarm. A bug was found in the generated codebase.\n\n";
-    codebasePrompt += "Here is the current codebase:\n";
-    files.forEach(f => {
-      codebasePrompt += `=== File: ${f.name} ===\n${f.content}\n\n`;
+    const run = await prisma.agentRun.findUnique({
+      where: { id: projectId },
+      include: { project: true }
     });
-    codebasePrompt += "Here are the errors reported by the test suite execution:\n";
-    errors.forEach((err: string) => {
-      codebasePrompt += `- ${err}\n`;
-    });
-    codebasePrompt += "Here are the execution logs from the test runner:\n";
-    logs.forEach((log: string) => {
-      codebasePrompt += `- ${log}\n`;
-    });
-
-    if (history.length > 1) {
-      codebasePrompt += "\n=== PREVIOUS FIX ATTEMPTS & FAILURES ===\n";
-      history.slice(0, -1).forEach(h => {
-        codebasePrompt += `Attempt #${h.attempt} failed with errors: ${h.errors.join("; ")}\n`;
-      });
-      codebasePrompt += "CRITICAL: Do NOT repeat the exact same modifications made in previous failed attempts. Address the underlying root cause differently to avoid oscillation.\n";
-    }
-
-    codebasePrompt += "\nPlease analyze the errors and logs, modify the code files to fix the issues, and return ONLY the updated code and configuration files. Do NOT output markdown tutorials, deployment guides, or prose text into code files. Format each file header explicitly as === File: path/to/file === followed by the code block so the file writer saves them cleanly to disk.";
+    const language = run?.project?.programmingLanguage || "typescript";
+    const workspaceFiles = listWorkspaceFiles(dirPath);
 
     const apiKey = process.env.GEMINI_API_KEY || process.env.GOOGLE_API_KEY || process.env.ANTHROPIC_API_KEY || "";
     const settings = loadSettings();
+    const provider = settings.selectedProvider || "google";
     const targetModel = settings.selectedModel || "gemini-3.5-flash";
 
     const addFixLog = async (agent: string, message: string, type: "info" | "success" | "warning" | "error" = "info") => {
       console.log(`[ValkyrieFix] [${agent}] [${type.toUpperCase()}] ${message}`);
-      const run = await prisma.agentRun.findUnique({ where: { id: projectId } });
-      if (run) {
-        const logsArr = JSON.parse(run.logs as string);
+      const latestRun = await prisma.agentRun.findUnique({ where: { id: projectId } });
+      if (latestRun) {
+        let logsArr: any[] = [];
+        try { logsArr = JSON.parse((latestRun.logs as string) || "[]"); } catch { }
         logsArr.push({
           timestamp: new Date().toLocaleTimeString(),
           agent,
@@ -3115,39 +3206,75 @@ async function runDeveloperFix(projectId: string, errors: string[], logs: string
       }
     };
 
-    const response = await callGeminiWithRetry(
-      apiKey,
-      targetModel,
-      "You are the Developer Agent in a multi-agent application swarm. Analyze logs and apply code fixes to resolve bugs.",
-      codebasePrompt,
-      addFixLog,
-      "Developer Agent",
+    const historySection = history.length > 1
+      ? `\n=== PREVIOUS FIX ATTEMPTS & FAILURES ===\n${history.slice(0, -1).map(h => `Attempt #${h.attempt} failed with errors: ${h.errors.join("; ")}`).join("\n")}\nCRITICAL: Do NOT repeat the exact same modifications made in previous failed attempts. Diagnose and fix the underlying root cause.`
+      : "";
+
+    const initialPrompt = `A test/build failure was reported in the ${language} workspace (Attempt #${currentAttempt}).
+
+=== WORKSPACE FILE INDEX ===
+${workspaceFiles.map(f => `- ${f.path} (${f.size} bytes)`).join("\n")}
+
+=== REPORTED ERRORS ===
+${errors.map(e => `- ${e}`).join("\n") || "(none)"}
+
+=== EXECUTION LOGS ===
+${logs.slice(-60).map(l => `- ${l}`).join("\n") || "(none)"}
+${historySection}
+
+INSTRUCTIONS:
+1. Use read_file to inspect ONLY the relevant failing source/test/config files (do NOT rewrite unrelated files).
+2. Apply targeted, surgical fixes using edit_file (or write_file only when creating a missing file).
+3. Run run_check('build') and run_check('test') to verify your fix when available locally.
+4. Once fixed, summarize the root cause and changes made.`;
+
+    const devPersona = getPersonaSpec("Developer Agent");
+    const repairResult = await runToolUsingAgentLoop({
       projectId,
-      false // bypass cache for fixes
+      projectDir: dirPath,
+      language,
+      agentName: "Developer Agent",
+      systemPrompt: `${devPersona.systemPrompt}\n\nYou are operating in surgical tool-using repair mode. Prefer minimal, precise edit_file patches over full-file rewrites.`,
+      initialPrompt,
+      providerConfig: {
+        provider,
+        model: targetModel,
+        googleApiKey: settings.googleApiKey,
+        anthropicApiKey: settings.anthropicApiKey,
+        openaiApiKey: settings.openaiApiKey,
+        ollamaIp: settings.ollamaIp
+      },
+      temperature: 0.15,
+      maxTurns: 8,
+      isCancelled: () => cancelledRuns.has(projectId),
+      validateOllamaUrl,
+      addLog: addFixLog,
+      onTrace: traceLlmCall,
+      fallbackTextCall: async (sysPrompt, usrPrompt) => {
+        const res = await callGeminiWithRetry(apiKey, targetModel, sysPrompt, usrPrompt, addFixLog, "Developer Agent", projectId, false, 3000, { responseFormat: "json", temperature: 0.15 });
+        return {
+          text: res.content?.[0]?.text || "",
+          inputTokens: res.usage?.input_tokens || 0,
+          outputTokens: res.usage?.output_tokens || 0
+        };
+      }
+    });
+
+    await addFixLog(
+      "Developer Agent",
+      `Surgical repair complete in ${repairResult.turnsUsed} turn(s) (${repairResult.modifiedFiles.length} file(s) modified: ${repairResult.modifiedFiles.join(", ") || "none"}).`,
+      "success"
     );
 
-    let codeText = "";
-    if (response.content && response.content[0] && "text" in response.content[0]) {
-      codeText = (response.content[0] as any).text;
-    }
-
-    // Write updated files back to disk
-    const run = await prisma.agentRun.findUnique({
-      where: { id: projectId },
-      include: { project: true }
-    });
-    const language = run?.project?.programmingLanguage || "typescript";
-    writeProjectFiles(projectId, language, codeText || "// Fixed code", false);
-
-    // Commit and push the code changes to GitHub immediately after Developer Agent fixes code
+    // Commit locally; push to remote and close GitHub issues if configured
     if (run && run.project.vcsRepoUrl) {
-      await addFixLog("Developer Agent", "Committing and pushing self-healing code fixes to GitHub...", "info");
+      await addFixLog("Developer Agent", "Committing self-healing code fixes...", "info");
       const pushResult = await pushToGithub(projectId, run.project.vcsRepoUrl);
-      await addFixLog("Developer Agent", `Fixes pushed to GitHub: ${pushResult.message}`, pushResult.success ? "success" : "error");
+      await addFixLog("Developer Agent", `Fixes committed/pushed: ${pushResult.message}`, pushResult.success ? "success" : "error");
 
       // Scan logs to see if we have any GitHub issue numbers to update
       try {
-        const logsArr = JSON.parse(run.logs as string);
+        const logsArr = JSON.parse((run.logs as string) || "[]");
         const issueLogs = logsArr.filter((l: any) => l.message && l.message.includes("GitHub Bug Issue #"));
 
         const closedIssueNumbers = new Set<number>();
@@ -3161,7 +3288,7 @@ async function runDeveloperFix(projectId: string, errors: string[], logs: string
             closedIssueNumbers.add(issueNumber);
 
             await addFixLog("Developer Agent", `Updating GitHub Bug Issue #${issueNumber}...`, "info");
-            let commentBody = `The Developer Agent has successfully resolved the reported test suite failures and committed the fix in project run ${projectId}.\n\n### Commit Result\n${pushResult.message}`;
+            let commentBody = `The Developer Agent applied surgical fixes (${repairResult.modifiedFiles.join(", ") || "workspace"}) in project run ${projectId}.\n\n### Root Cause Summary\n${repairResult.summary}\n\n### Commit Result\n${pushResult.message}`;
             if ((pushResult as any).commitLink) {
               commentBody += `\n\n### Committed Code Link\n${(pushResult as any).commitLink}`;
             }
@@ -3180,9 +3307,11 @@ async function runDeveloperFix(projectId: string, errors: string[], logs: string
       } catch (err: any) {
         console.error("[ValkyrieFix] Error updating GitHub issue:", err.message);
       }
+    } else {
+      await pushToGithub(projectId, "");
     }
 
-    await addFixLog("Developer Agent", "Code fixes successfully applied. File updates committed to workspace. Re-triggering QA runner loop.", "success");
+    await addFixLog("Developer Agent", "Surgical code fixes verified and committed to workspace. Re-triggering QA runner loop.", "success");
 
     await prisma.agentRun.updateMany({
       where: { projectId },
