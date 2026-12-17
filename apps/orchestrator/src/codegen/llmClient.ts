@@ -1,3 +1,5 @@
+import crypto from "crypto";
+
 export type ModelTier = "reasoning" | "coding" | "fast";
 
 export interface ProviderConfig {
@@ -44,6 +46,33 @@ export interface LlmToolCallResponse {
 }
 
 const DEFAULT_TIMEOUT_MS = 180_000;
+const RETRYABLE_HTTP_STATUSES = new Set([429, 500, 502, 503, 529]);
+
+async function fetchWithTransientRetry(
+  url: string,
+  init: RequestInit,
+  maxAttempts: number = 3
+): Promise<Response> {
+  let lastError: unknown = null;
+  for (let attempt = 1; attempt <= maxAttempts; attempt++) {
+    try {
+      const response = await fetch(url, init);
+      if (!RETRYABLE_HTTP_STATUSES.has(response.status) || attempt === maxAttempts) {
+        return response;
+      }
+      const delayMs = Math.min(1500 * Math.pow(2, attempt - 1), 10_000);
+      await new Promise((resolve) => setTimeout(resolve, delayMs));
+    } catch (err) {
+      lastError = err;
+      if (attempt === maxAttempts) {
+        throw err;
+      }
+      const delayMs = Math.min(1500 * Math.pow(2, attempt - 1), 10_000);
+      await new Promise((resolve) => setTimeout(resolve, delayMs));
+    }
+  }
+  throw lastError instanceof Error ? lastError : new Error("Transient fetch failure");
+}
 
 /**
  * Tiered model routing: uses the configured primary model for reasoning/coding tasks,
@@ -161,7 +190,7 @@ export async function callLlmWithTools(params: {
       messages: anthropicMessages
     };
 
-    const response = await fetch("https://api.anthropic.com/v1/messages", {
+    const response = await fetchWithTransientRetry("https://api.anthropic.com/v1/messages", {
       method: "POST",
       headers: {
         "Content-Type": "application/json",
@@ -186,7 +215,7 @@ export async function callLlmWithTools(params: {
     const toolCalls: ToolCallRequest[] = contentBlocks
       .filter(b => b.type === "tool_use")
       .map(b => ({
-        id: String(b.id || `tc_${Math.random().toString(36).slice(2, 10)}`),
+        id: String(b.id || `tc_${crypto.randomUUID()}`),
         name: String(b.name),
         input: (b.input && typeof b.input === "object") ? b.input : {}
       }));
@@ -263,7 +292,7 @@ export async function callLlmWithTools(params: {
       body.max_tokens = maxTokens;
     }
 
-    const response = await fetch("https://api.openai.com/v1/chat/completions", {
+    const response = await fetchWithTransientRetry("https://api.openai.com/v1/chat/completions", {
       method: "POST",
       headers: {
         "Content-Type": "application/json",
@@ -292,7 +321,7 @@ export async function callLlmWithTools(params: {
             parsedArgs = {};
           }
           return {
-            id: String(tc.id || `tc_${Math.random().toString(36).slice(2, 10)}`),
+            id: String(tc.id || `tc_${crypto.randomUUID()}`),
             name: String(tc.function?.name || ""),
             input: parsedArgs
           };
@@ -347,7 +376,7 @@ export async function callLlmWithTools(params: {
     }
 
     const url = `https://generativelanguage.googleapis.com/v1beta/models/${encodeURIComponent(activeModel)}:generateContent`;
-    const response = await fetch(url, {
+    const response = await fetchWithTransientRetry(url, {
       method: "POST",
       headers: {
         "Content-Type": "application/json",
@@ -434,7 +463,7 @@ export async function callLlmWithTools(params: {
     }
   }
 
-  const response = await fetch(`${ollamaBaseUrl.replace(/\/+$/, "")}/api/chat`, {
+  const response = await fetchWithTransientRetry(`${ollamaBaseUrl.replace(/\/+$/, "")}/api/chat`, {
     method: "POST",
     headers: { "Content-Type": "application/json" },
     signal: AbortSignal.timeout(DEFAULT_TIMEOUT_MS),
