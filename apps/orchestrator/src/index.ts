@@ -41,6 +41,7 @@ import {
   applySurgicalEdit
 } from "./codegen/sandboxTools";
 import { runToolUsingAgentLoop } from "./codegen/agentLoop";
+import { createZipBuffer, crc32 } from "./codegen/zipBuilder";
 
 export {
   isValidProjectId,
@@ -54,7 +55,9 @@ export {
   extractPublicSignatures,
   selectModelForTier,
   runStaticSecurityScan,
-  applySurgicalEdit
+  applySurgicalEdit,
+  createZipBuffer,
+  crc32
 };
 
 const execFileAsync = promisify(execFile);
@@ -665,14 +668,14 @@ app.post("/api/admin/settings", { preHandler: [authMiddleware, requireRole(["adm
   const settings = loadSettings();
   settings.selectedModel = String(selectedModel).trim();
   settings.selectedProvider = selectedProvider.toLowerCase();
-  if (typeof googleApiKey === "string" && !isMaskedApiKey(googleApiKey, settings.googleApiKey)) {
-    settings.googleApiKey = googleApiKey;
+  if (typeof googleApiKey === "string" && googleApiKey.trim().length > 0 && !isMaskedApiKey(googleApiKey, settings.googleApiKey)) {
+    settings.googleApiKey = googleApiKey.trim();
   }
-  if (typeof anthropicApiKey === "string" && !isMaskedApiKey(anthropicApiKey, settings.anthropicApiKey)) {
-    settings.anthropicApiKey = anthropicApiKey;
+  if (typeof anthropicApiKey === "string" && anthropicApiKey.trim().length > 0 && !isMaskedApiKey(anthropicApiKey, settings.anthropicApiKey)) {
+    settings.anthropicApiKey = anthropicApiKey.trim();
   }
-  if (typeof openaiApiKey === "string" && !isMaskedApiKey(openaiApiKey, settings.openaiApiKey)) {
-    settings.openaiApiKey = openaiApiKey;
+  if (typeof openaiApiKey === "string" && openaiApiKey.trim().length > 0 && !isMaskedApiKey(openaiApiKey, settings.openaiApiKey)) {
+    settings.openaiApiKey = openaiApiKey.trim();
   }
   if (typeof ollamaIp === "string" && ollamaIp.trim()) {
     settings.ollamaIp = ollamaIp.trim();
@@ -846,6 +849,69 @@ app.get("/api/admin/users", { preHandler: [authMiddleware, requireRole(["admin"]
   } catch (err: any) {
     console.error("[AdminUser] Error fetching users:", err.message);
     return reply.status(500).send({ error: "Failed to fetch users." });
+  }
+});
+
+// REST: Admin - Update User Role / Name
+app.patch("/api/admin/users/:id", { preHandler: [authMiddleware, requireRole(["admin"])] }, async (req: FastifyRequest, reply: FastifyReply) => {
+  const userId = (req.params as any).id;
+  const { role, name } = (req.body as any) || {};
+
+  if (!userId || typeof userId !== "string") {
+    return reply.status(400).send({ error: "User ID is required." });
+  }
+  if (role !== undefined && (typeof role !== "string" || !VALID_USER_ROLES.has(role))) {
+    return reply.status(400).send({ error: `Invalid role. Allowed roles: ${Array.from(VALID_USER_ROLES).join(", ")}.` });
+  }
+  if (name !== undefined && typeof name !== "string") {
+    return reply.status(400).send({ error: "Invalid name format." });
+  }
+
+  try {
+    const existing = await prisma.user.findUnique({ where: { id: userId } });
+    if (!existing) {
+      return reply.status(404).send({ error: "User not found." });
+    }
+
+    const updated = await prisma.user.update({
+      where: { id: userId },
+      data: {
+        ...(role !== undefined ? { role } : {}),
+        ...(name !== undefined ? { name: name.trim() || null } : {})
+      },
+      include: { tenant: true }
+    });
+    console.log(`[AdminUser] Updated user ${userId}: role=${updated.role}`);
+    return reply.send(updated);
+  } catch (err: any) {
+    console.error("[AdminUser] Error updating user:", err.message);
+    return reply.status(500).send({ error: "Failed to update user." });
+  }
+});
+
+// REST: Admin - Delete User
+app.delete("/api/admin/users/:id", { preHandler: [authMiddleware, requireRole(["admin"])] }, async (req: FastifyRequest, reply: FastifyReply) => {
+  const userId = (req.params as any).id;
+  const currentUser = (req as any).user;
+
+  if (!userId || typeof userId !== "string") {
+    return reply.status(400).send({ error: "User ID is required." });
+  }
+  if (currentUser && currentUser.id === userId) {
+    return reply.status(400).send({ error: "You cannot delete your own active admin account." });
+  }
+
+  try {
+    const existing = await prisma.user.findUnique({ where: { id: userId } });
+    if (!existing) {
+      return reply.status(404).send({ error: "User not found." });
+    }
+    await prisma.user.delete({ where: { id: userId } });
+    console.log(`[AdminUser] Deleted user ${userId} (${existing.email})`);
+    return reply.send({ success: true, id: userId });
+  } catch (err: any) {
+    console.error("[AdminUser] Error deleting user:", err.message);
+    return reply.status(500).send({ error: "Failed to delete user." });
   }
 });
 
@@ -2857,6 +2923,49 @@ app.get("/api/projects/:id/run", { preHandler: [authMiddleware] }, async (req: F
       fileList = getFilesListRecursive(projectDirPath);
     }
 
+    let parsedCostInfo = { promptTokens: 0, completionTokens: 0, costUSD: 0 };
+    try {
+      const rawCost = JSON.parse((run.costInfo as string) || "{}");
+      parsedCostInfo = {
+        promptTokens: Number(rawCost.promptTokens) || 0,
+        completionTokens: Number(rawCost.completionTokens) || 0,
+        costUSD: Number(rawCost.costUSD) || 0
+      };
+    } catch { }
+
+    let contractSummary: {
+      moduleName: string;
+      sharedContracts: string;
+      waves: Array<Array<{ path: string; description: string; role: string; dependsOn: string[] }>>;
+    } | null = null;
+    try {
+      const contractPath = resolveSafePathNoSymlink(path.resolve(projectDirPath), "docs/contract.json");
+      if (contractPath && fs.existsSync(contractPath)) {
+        const rawContract = fs.readFileSync(contractPath, "utf-8");
+        const parsed = parseArchitectureContract(
+          rawContract,
+          run.project.programmingLanguage || "typescript",
+          run.project.name || projectId,
+          50
+        );
+        if (parsed && parsed.files.length > 0) {
+          const waves = buildTopologicalWaves(parsed.files);
+          contractSummary = {
+            moduleName: parsed.moduleName || "",
+            sharedContracts: parsed.sharedContracts || "",
+            waves: waves.map((wave) =>
+              wave.map((f) => ({
+                path: f.path,
+                description: f.description,
+                role: f.role,
+                dependsOn: f.dependsOn || []
+              }))
+            )
+          };
+        }
+      }
+    } catch { }
+
     return reply.send({
       projectId,
       projectName: run.project.name,
@@ -2867,6 +2976,8 @@ app.get("/api/projects/:id/run", { preHandler: [authMiddleware] }, async (req: F
       vcsRepoUrl: run.project.vcsRepoUrl || null,
       createdAt: run.project.createdAt,
       status: run.status,
+      costInfo: parsedCostInfo,
+      contract: contractSummary,
       files: fileList,
       logs: parsedLogs
     });
@@ -2928,6 +3039,73 @@ app.get("/api/projects/:id/file", { preHandler: [authMiddleware] }, async (req: 
   } catch (err: any) {
     console.error("[GetFile] Error reading file:", err.message);
     return reply.status(500).send({ error: "Failed to read file." });
+  }
+});
+
+// REST: Download entire synthesized workspace as a PKZIP archive
+app.get("/api/projects/:id/download", { preHandler: [authMiddleware] }, async (req: FastifyRequest, reply: FastifyReply) => {
+  const projectId = (req.params as any).id;
+  const user = (req as any).user;
+
+  if (!isValidProjectId(projectId)) {
+    return reply.status(400).send({ error: "Invalid project ID format." });
+  }
+
+  try {
+    const project = await prisma.project.findUnique({ where: { id: projectId } });
+    if (!project || (user.role !== "admin" && project.tenantId !== user.tenantId)) {
+      return reply.status(404).send({ error: "Project not found." });
+    }
+
+    const basePath = path.resolve(__dirname, "../../../generated", projectId);
+    if (!fs.existsSync(basePath)) {
+      return reply.status(404).send({ error: "Generated workspace not found." });
+    }
+
+    const MAX_ZIP_FILES = 1000;
+    const MAX_ZIP_BYTES = 50 * 1024 * 1024; // 50 MB uncompressed cap
+    const entries: Array<{ name: string; content: Buffer }> = [];
+    let totalBytes = 0;
+
+    const collectEntries = (dir: string, relBase: string = "") => {
+      if (entries.length >= MAX_ZIP_FILES || totalBytes >= MAX_ZIP_BYTES) return;
+      const items = fs.readdirSync(dir);
+      for (const item of items) {
+        if (entries.length >= MAX_ZIP_FILES || totalBytes >= MAX_ZIP_BYTES) break;
+        if (item === "node_modules" || item === ".git" || item === ".next") continue;
+        const fullPath = path.join(dir, item);
+        const relPath = relBase ? `${relBase}/${item}` : item;
+        const stat = fs.lstatSync(fullPath);
+        if (stat.isSymbolicLink()) continue;
+        if (stat.isDirectory()) {
+          collectEntries(fullPath, relPath);
+        } else if (stat.isFile()) {
+          if (totalBytes + stat.size > MAX_ZIP_BYTES) continue;
+          const safeFile = resolveSafePathNoSymlink(basePath, relPath);
+          if (!safeFile) continue;
+          entries.push({ name: relPath, content: fs.readFileSync(safeFile) });
+          totalBytes += stat.size;
+        }
+      }
+    };
+
+    collectEntries(basePath);
+    if (entries.length === 0) {
+      return reply.status(404).send({ error: "No downloadable files found in workspace." });
+    }
+
+    const zipBuffer = createZipBuffer(entries);
+    const safeFilename = (project.name || projectId)
+      .replace(/[^a-zA-Z0-9_-]+/g, "-")
+      .replace(/^-+|-+$/g, "") || projectId;
+
+    reply.header("Content-Type", "application/zip");
+    reply.header("Content-Disposition", `attachment; filename="${safeFilename}.zip"`);
+    reply.header("Cache-Control", "no-store");
+    return reply.send(zipBuffer);
+  } catch (err: any) {
+    console.error("[DownloadZip] Error creating workspace archive:", err.message);
+    return reply.status(500).send({ error: "Failed to build workspace ZIP archive." });
   }
 });
 
@@ -4129,15 +4307,18 @@ app.get("/api/admin/stats", { preHandler: [authMiddleware, requireRole(["admin"]
       } catch (e) { }
     });
 
+    const activeSettings = loadSettings();
     return reply.send({
       projectCount,
       runsCount,
-      totalCostUSD: totalCostUSD > 0 ? totalCostUSD : 15.32,
-      totalTokens: totalTokens > 0 ? totalTokens : 130000,
+      totalCostUSD: Number(totalCostUSD.toFixed(4)),
+      totalTokens,
+      activeProvider: activeSettings.selectedProvider,
+      activeModel: activeSettings.selectedModel,
       agentCosts: Object.entries(agentCostsMap).map(([role, metrics]) => ({
         role,
-        tokensUsed: metrics.tokensUsed > 0 ? metrics.tokensUsed : Math.floor(Math.random() * 50000 + 10000),
-        costUSD: metrics.costUSD > 0 ? metrics.costUSD : Number((Math.random() * 2 + 0.5).toFixed(2))
+        tokensUsed: metrics.tokensUsed,
+        costUSD: Number(metrics.costUSD.toFixed(4))
       }))
     });
   } catch (err: any) {

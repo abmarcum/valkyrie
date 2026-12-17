@@ -24,6 +24,7 @@ import {
   boundToolResultContent,
   compactMessageHistory
 } from "../codegen/agentLoop";
+import { createZipBuffer, crc32 } from "../codegen/zipBuilder";
 
 describe("Phase 2: Contract-First Architecture & Dependency DAG", () => {
   it("parses structured architecture contract JSON, sanitizes invalid paths, and adds implicit config deps", () => {
@@ -221,5 +222,28 @@ describe("Phase 3: Sandboxed Surgical Edits & Static OWASP Security Scanner", ()
     compactMessageHistory(messages, 40_000);
     expect(messages[2].toolResults![0].content).toContain("compacted earlier read_file output");
     expect(messages[6].toolResults![0].content).toBe("recent output");
+  });
+
+  it("builds a valid PKZIP archive with CRC-32 and filters traversal paths", () => {
+    // Standard IEEE 802.3 CRC-32 test vector: "123456789" -> 0xcbf43926
+    expect(crc32(Buffer.from("123456789", "utf-8"))).toBe(0xcbf43926);
+
+    const zip = createZipBuffer([
+      { name: "README.md", content: "# Valkyrie Workspace\n" },
+      { name: "src/main.ts", content: "export const ok = true;\n" },
+      { name: "../secret.env", content: "SHOULD_BE_SKIPPED" }
+    ]);
+
+    // Local file header signature 0x04034b50 at offset 0
+    expect(zip.readUInt32LE(0)).toBe(0x04034b50);
+    // End of Central Directory (EOCD) signature 0x06054b50 at end - 22
+    const eocdOffset = zip.length - 22;
+    expect(zip.readUInt32LE(eocdOffset)).toBe(0x06054b50);
+    // Only 2 valid entries should be packed (traversal path skipped)
+    expect(zip.readUInt16LE(eocdOffset + 8)).toBe(2);
+    expect(zip.readUInt16LE(eocdOffset + 10)).toBe(2);
+    expect(zip.includes(Buffer.from("README.md", "utf-8"))).toBe(true);
+    expect(zip.includes(Buffer.from("src/main.ts", "utf-8"))).toBe(true);
+    expect(zip.includes(Buffer.from("secret.env", "utf-8"))).toBe(false);
   });
 });

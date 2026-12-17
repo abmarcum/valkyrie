@@ -13,17 +13,17 @@ export default function Icon() {
     (
       <div
         style={{
-          fontSize: 20,
-          background: "linear-gradient(to bottom right, #7c3aed, #4f46e5)",
+          fontSize: 19,
+          background: "linear-gradient(135deg, #0071E3, #2997FF)",
           width: "100%",
           height: "100%",
           display: "flex",
           alignItems: "center",
           justifyContent: "center",
           color: "white",
-          fontWeight: "bold",
+          fontWeight: 700,
           borderRadius: "8px",
-          fontFamily: "sans-serif",
+          fontFamily: "-apple-system, BlinkMacSystemFont, sans-serif",
         }}
       >
         V
