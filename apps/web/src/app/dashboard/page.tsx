@@ -4,6 +4,7 @@ import React, { useState, useEffect, useRef } from "react";
 import { useRouter } from "next/navigation";
 import { ORCHESTRATOR_URL } from "@/lib/config";
 import { getUserSession, type UserSession } from "@/lib/auth";
+import { useToast, ToastStack, ConfirmDialog } from "@/components/AppleFeedback";
 
 interface Project {
   id: string;
@@ -46,10 +47,16 @@ export default function Dashboard() {
   const [cloud, setCloud] = useState("aws");
   const [dbPlatform, setDbPlatform] = useState("postgresql");
   const [projectScope, setProjectScope] = useState<"small" | "medium" | "large">("medium");
-  const [failover, setFailover] = useState("basic");
   const [vcsRepo, setVcsRepo] = useState("");
   const [vcsAuthType, setVcsAuthType] = useState("personal_access_token");
   const [githubInstallationId, setGithubInstallationId] = useState("");
+
+  // Active Pipelines search & status filters + Apple feedback dialogs
+  const [projectSearch, setProjectSearch] = useState("");
+  const [statusFilter, setStatusFilter] = useState<"ALL" | "ACTIVE" | "APPROVAL" | "RUNNING" | "FAILED">("ALL");
+  const [pendingDeleteProject, setPendingDeleteProject] = useState<Project | null>(null);
+  const [deletingProject, setDeletingProject] = useState(false);
+  const { toasts, toast, dismiss } = useToast();
 
   const fetchProjects = async (token: string) => {
     try {
@@ -118,31 +125,39 @@ export default function Dashboard() {
     router.push("/login");
   };
 
-  const handleDelete = async (projectId: string, e: React.MouseEvent) => {
+  const handleDeleteClick = (project: Project, e: React.MouseEvent) => {
     e.stopPropagation();
     if (user?.role === "viewer") {
-      alert("Permission Denied: Viewers cannot delete projects.");
+      toast("Permission Denied: Viewers cannot delete projects.", "error");
       return;
     }
+    setPendingDeleteProject(project);
+  };
 
-    if (!confirm("Are you sure you want to delete this project and clean up its code workspace?")) return;
-
+  const confirmDeleteProject = async () => {
+    if (!pendingDeleteProject) return;
     const token = localStorage.getItem("token");
+    setDeletingProject(true);
     try {
-      const response = await fetch(`${ORCHESTRATOR_URL}/api/projects/${projectId}`, {
+      const response = await fetch(`${ORCHESTRATOR_URL}/api/projects/${pendingDeleteProject.id}`, {
         method: "DELETE",
         headers: {
           "Authorization": `Bearer ${token}`
         }
       });
       if (response.ok) {
+        toast(`Deleted "${pendingDeleteProject.name}" and cleaned up workspace.`, "success");
+        setPendingDeleteProject(null);
         if (token) fetchProjects(token);
       } else {
         const errData = await response.json();
-        alert(errData.error || "Failed to delete project.");
+        toast(errData.error || "Failed to delete project.", "error");
       }
     } catch (err) {
       console.error("Error deleting project:", err);
+      toast("Network error while deleting project.", "error");
+    } finally {
+      setDeletingProject(false);
     }
   };
 
@@ -153,7 +168,7 @@ export default function Dashboard() {
     
     for (const file of fileArray) {
       if (file.size > MAX_UPLOAD_SIZE_BYTES) {
-        alert(`File '${file.name}' exceeds the 10 MB upload limit.`);
+        toast(`File '${file.name}' exceeds the 10 MB upload limit.`, "warning");
         continue;
       }
       const fileId = `file-${Date.now()}-${Math.random().toString(36).substring(2, 7)}`;
@@ -161,7 +176,7 @@ export default function Dashboard() {
       const isTxt = file.name.toLowerCase().endsWith(".txt") || file.type === "text/plain";
 
       if (!isPdf && !isTxt) {
-        alert(`Unsupported file format for '${file.name}'. Please upload .txt or .pdf specification files.`);
+        toast(`Unsupported file format for '${file.name}'. Please upload .txt or .pdf specification files.`, "warning");
         continue;
       }
 
@@ -213,7 +228,7 @@ export default function Dashboard() {
   const handleCreate = async (e: React.FormEvent) => {
     e.preventDefault();
     if (user?.role === "viewer") {
-      alert("Permission Denied: Viewers cannot trigger new swarm generations.");
+      toast("Permission Denied: Viewers cannot trigger new swarm generations.", "error");
       return;
     }
     if (!name) return;
@@ -257,21 +272,54 @@ export default function Dashboard() {
         router.push(`/project/${projectId}/run`);
       } else {
         const errData = await response.json();
-        alert(errData.error || "Failed to start agent swarm run.");
+        toast(errData.error || "Failed to start agent swarm run.", "error");
       }
     } catch (err) {
       console.error("Error communicating with orchestrator:", err);
+      toast("Unable to reach the orchestrator service.", "error");
     }
   };
 
   const isViewer = user?.role === "viewer";
   const isAdmin = user?.role === "admin";
 
+  const filteredProjects = projects.filter((proj) => {
+    const query = projectSearch.trim().toLowerCase();
+    const matchesSearch =
+      !query ||
+      proj.name.toLowerCase().includes(query) ||
+      proj.language.toLowerCase().includes(query) ||
+      proj.cloud.toLowerCase().includes(query) ||
+      proj.description.toLowerCase().includes(query);
+    if (!matchesSearch) return false;
+    if (statusFilter === "ALL") return true;
+    if (statusFilter === "ACTIVE") return proj.status === "ACTIVE";
+    if (statusFilter === "APPROVAL") return proj.status === "AWAITING_APPROVAL";
+    if (statusFilter === "FAILED") return proj.status === "FAILED" || proj.status === "CANCELLED";
+    // RUNNING
+    return !["ACTIVE", "AWAITING_APPROVAL", "FAILED", "CANCELLED"].includes(proj.status);
+  });
+
   const inputClass = "w-full bg-white border border-[#D2D2D7] rounded-xl px-3.5 py-2.5 text-sm text-[#1D1D1F] placeholder:text-[#86868B] focus:outline-none focus:border-[#0071E3] focus:ring-4 focus:ring-[#0071E3]/15 transition-all disabled:opacity-50 disabled:bg-[#F5F5F7]";
   const labelClass = "block text-xs font-medium text-[#6E6E73] mb-1.5";
 
   return (
     <div className="min-h-screen bg-[#F5F5F7] text-[#1D1D1F] font-sans">
+      <ToastStack toasts={toasts} onDismiss={dismiss} />
+      <ConfirmDialog
+        open={Boolean(pendingDeleteProject)}
+        title="Delete Project Workspace?"
+        description={
+          pendingDeleteProject
+            ? `This will permanently delete "${pendingDeleteProject.name}" along with its run history and generated code workspace.`
+            : ""
+        }
+        confirmLabel="Delete Project"
+        destructive
+        busy={deletingProject}
+        onConfirm={confirmDeleteProject}
+        onCancel={() => setPendingDeleteProject(null)}
+      />
       {/* Frosted Apple Navigation Header */}
       <header className="border-b border-black/[0.06] bg-white/80 backdrop-blur-xl sticky top-0 z-50 py-3 sm:py-0 min-h-16 flex items-center">
         <div className="max-w-7xl w-full mx-auto px-6 flex flex-col sm:flex-row items-center justify-between gap-4">
@@ -548,20 +596,6 @@ export default function Dashboard() {
                   <option value="redis">Redis (In-Memory Key/Value)</option>
                 </select>
               </div>
-
-              <div>
-                <label className={labelClass}>Failover Strategy</label>
-                <select
-                  value={failover}
-                  onChange={(e) => setFailover(e.target.value)}
-                  className={inputClass}
-                  disabled={isViewer}
-                >
-                  <option value="basic">Single Instance with Auto-Restart</option>
-                  <option value="multi-zone">Multi-Availability Zone (Active-Active)</option>
-                  <option value="region">Multi-Region Replication</option>
-                </select>
-              </div>
             </div>
 
             {/* VCS configuration section */}
@@ -626,12 +660,48 @@ export default function Dashboard() {
 
         {/* Existing Projects Sidebar */}
         <section className="bg-white border border-black/[0.06] rounded-3xl p-6 sm:p-7 shadow-[0_2px_16px_rgba(0,0,0,0.04)] flex flex-col">
-          <div className="flex items-center justify-between mb-5">
+          <div className="flex items-center justify-between mb-4">
             <h2 className="text-xl font-semibold tracking-[-0.02em] text-[#1D1D1F]">Active Pipelines</h2>
             <span className="text-xs font-medium px-2.5 py-0.5 rounded-full bg-[#F5F5F7] text-[#6E6E73]">
-              {projects.length}
+              {filteredProjects.length}{filteredProjects.length !== projects.length ? ` / ${projects.length}` : ""}
             </span>
           </div>
+
+          {projects.length > 0 && (
+            <div className="space-y-2.5 mb-4">
+              <input
+                type="search"
+                value={projectSearch}
+                onChange={(e) => setProjectSearch(e.target.value)}
+                placeholder="Search pipelines by name, language, cloud…"
+                className="w-full bg-[#F5F5F7] border border-transparent focus:bg-white focus:border-[#0071E3] focus:ring-4 focus:ring-[#0071E3]/15 rounded-xl px-3.5 py-2 text-xs text-[#1D1D1F] placeholder:text-[#86868B] focus:outline-none transition-all"
+              />
+              <div className="flex flex-wrap gap-1.5">
+                {(
+                  [
+                    { key: "ALL", label: "All" },
+                    { key: "ACTIVE", label: "Active" },
+                    { key: "APPROVAL", label: "Approval" },
+                    { key: "RUNNING", label: "Running" },
+                    { key: "FAILED", label: "Failed" }
+                  ] as const
+                ).map((pill) => (
+                  <button
+                    key={pill.key}
+                    type="button"
+                    onClick={() => setStatusFilter(pill.key)}
+                    className={`px-2.5 py-1 rounded-full text-[11px] font-medium transition-colors cursor-pointer ${
+                      statusFilter === pill.key
+                        ? "bg-[#1D1D1F] text-white"
+                        : "bg-[#F5F5F7] text-[#6E6E73] hover:bg-[#E8E8ED] hover:text-[#1D1D1F]"
+                    }`}
+                  >
+                    {pill.label}
+                  </button>
+                ))}
+              </div>
+            </div>
+          )}
           
           <div className="space-y-3 flex-1">
             {projects.length === 0 ? (
@@ -639,8 +709,22 @@ export default function Dashboard() {
                 <p className="text-sm font-medium text-[#1D1D1F]">No pipelines yet</p>
                 <p className="text-xs text-[#86868B] mt-1">Create your first application on the left to start an agent run.</p>
               </div>
+            ) : filteredProjects.length === 0 ? (
+              <div className="h-36 rounded-2xl border border-dashed border-[#D2D2D7] bg-[#FAFAFC] flex flex-col items-center justify-center text-center p-6">
+                <p className="text-sm font-medium text-[#1D1D1F]">No matching pipelines</p>
+                <button
+                  type="button"
+                  onClick={() => {
+                    setProjectSearch("");
+                    setStatusFilter("ALL");
+                  }}
+                  className="mt-2 text-xs font-medium text-[#0071E3] hover:underline cursor-pointer"
+                >
+                  Reset filters
+                </button>
+              </div>
             ) : (
-              projects.map((proj) => (
+              filteredProjects.map((proj) => (
                 <div
                   key={proj.id}
                   className="border border-black/[0.06] hover:border-[#0071E3]/40 bg-[#FAFAFC] hover:bg-white p-4 rounded-2xl transition-all cursor-pointer group hover:shadow-[0_4px_14px_rgba(0,0,0,0.05)]"
@@ -662,7 +746,7 @@ export default function Dashboard() {
                       </span>
                       {!isViewer && (
                         <button
-                          onClick={(e) => handleDelete(proj.id, e)}
+                          onClick={(e) => handleDeleteClick(proj, e)}
                           className="text-xs text-[#86868B] hover:text-red-600 font-semibold px-1.5 py-0.5 rounded-lg hover:bg-red-50 transition-colors cursor-pointer"
                           title="Delete Project"
                         >

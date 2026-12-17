@@ -4,6 +4,7 @@ import React, { useState, useEffect, useRef } from "react";
 import { useParams, useRouter } from "next/navigation";
 import { ORCHESTRATOR_URL } from "@/lib/config";
 import { getUserSession, sanitizeExternalUrl, sanitizeMarkdownHref, type UserSession } from "@/lib/auth";
+import { useToast, ToastStack, ConfirmDialog } from "@/components/AppleFeedback";
 
 interface LogMessage {
   timestamp: string;
@@ -17,6 +18,13 @@ interface Milestone {
   status: "idle" | "running" | "success" | "failed";
 }
 
+interface ContractWaveFile {
+  path: string;
+  description: string;
+  role: string;
+  dependsOn: string[];
+}
+
 interface ProjectData {
   projectId: string;
   projectName: string;
@@ -27,7 +35,93 @@ interface ProjectData {
   vcsRepoUrl: string | null;
   createdAt: string;
   status: string;
+  costInfo?: {
+    promptTokens: number;
+    completionTokens: number;
+    costUSD: number;
+  };
+  contract?: {
+    moduleName: string;
+    sharedContracts: string;
+    waves: ContractWaveFile[][];
+  } | null;
   files: Array<{ path: string; size: number; tokens?: number; costUSD?: number }>;
+}
+
+type FileCategoryKey = "specs" | "source" | "tests" | "infra";
+
+interface FileGroup {
+  key: FileCategoryKey;
+  label: string;
+  badgeClass: string;
+  files: ProjectData["files"];
+}
+
+function categorizeWorkspaceFiles(files: ProjectData["files"]): FileGroup[] {
+  const groups: Record<FileCategoryKey, ProjectData["files"]> = {
+    specs: [],
+    source: [],
+    tests: [],
+    infra: []
+  };
+
+  for (const file of files) {
+    const lower = file.path.toLowerCase();
+    const base = lower.split("/").pop() || lower;
+    if (
+      lower.startsWith("docs/") ||
+      lower.startsWith("data/") ||
+      base === "readme.md" ||
+      base === "license" ||
+      base === "license.md" ||
+      lower.endsWith(".md")
+    ) {
+      groups.specs.push(file);
+    } else if (
+      lower.includes("_test.") ||
+      lower.includes(".test.") ||
+      lower.includes(".spec.") ||
+      lower.startsWith("tests/") ||
+      lower.includes("/__tests__/") ||
+      base.startsWith("test_")
+    ) {
+      groups.tests.push(file);
+    } else if (
+      base === "dockerfile" ||
+      base.startsWith("docker-compose") ||
+      lower.startsWith("k8s/") ||
+      lower.startsWith("terraform/") ||
+      lower.startsWith(".github/") ||
+      base === "makefile" ||
+      base === "package.json" ||
+      base === "package-lock.json" ||
+      base === "tsconfig.json" ||
+      base === "go.mod" ||
+      base === "go.sum" ||
+      base === "requirements.txt" ||
+      base === "pyproject.toml" ||
+      base === "pom.xml" ||
+      base === "cmakelists.txt" ||
+      lower.endsWith(".csproj") ||
+      lower.endsWith(".yml") ||
+      lower.endsWith(".yaml") ||
+      lower.endsWith(".toml") ||
+      base.startsWith(".env")
+    ) {
+      groups.infra.push(file);
+    } else {
+      groups.source.push(file);
+    }
+  }
+
+  const ordered: FileGroup[] = [
+    { key: "specs", label: "Specs & Contracts", badgeClass: "bg-indigo-50 text-indigo-700 border-indigo-200/80", files: groups.specs },
+    { key: "source", label: "Source Code", badgeClass: "bg-blue-50 text-[#0071E3] border-blue-200/80", files: groups.source },
+    { key: "tests", label: "Tests", badgeClass: "bg-emerald-50 text-emerald-700 border-emerald-200/80", files: groups.tests },
+    { key: "infra", label: "Infrastructure & Config", badgeClass: "bg-amber-50 text-amber-800 border-amber-200/80", files: groups.infra }
+  ];
+
+  return ordered.filter((g) => g.files.length > 0);
 }
 
 const MILESTONE_ORDER = [
@@ -308,7 +402,15 @@ export default function RunPipeline() {
   const [useCache, setUseCache] = useState(true);
   const [user, setUser] = useState<UserSession | null>(null);
   const [projectData, setProjectData] = useState<ProjectData | null>(null);
-  const [showAllFiles, setShowAllFiles] = useState(false);
+  const [collapsedGroups, setCollapsedGroups] = useState<Record<string, boolean>>({});
+  const [fileSearch, setFileSearch] = useState("");
+  const [dagExpanded, setDagExpanded] = useState(false);
+  const [logFilter, setLogFilter] = useState<"all" | "errors" | "tools" | "developer" | "security" | "qa">("all");
+  const [logSearch, setLogSearch] = useState("");
+  const [downloadingZip, setDownloadingZip] = useState(false);
+  const [confirmAction, setConfirmAction] = useState<"restart" | "cancel" | null>(null);
+  const [actionBusy, setActionBusy] = useState(false);
+  const { toasts, toast, dismiss } = useToast();
   
   const logsContainerRef = useRef<HTMLDivElement | null>(null);
   const [autoScroll, setAutoScroll] = useState(true);
@@ -319,7 +421,50 @@ export default function RunPipeline() {
     if (navigator.clipboard) {
       navigator.clipboard.writeText(formattedLogs);
       setCopied(true);
+      toast("Copied live logs to clipboard.", "success");
       setTimeout(() => setCopied(false), 2000);
+    }
+  };
+
+  const handleCopyCloneCommand = (repoUrl: string) => {
+    const cmd = `git clone ${repoUrl}`;
+    if (navigator.clipboard) {
+      navigator.clipboard.writeText(cmd);
+      toast("Copied git clone command to clipboard.", "success");
+    }
+  };
+
+  const handleDownloadZip = async () => {
+    const token = localStorage.getItem("token");
+    if (!token || !id) return;
+    setDownloadingZip(true);
+    try {
+      const res = await fetch(`${ORCHESTRATOR_URL}/api/projects/${id}/download`, {
+        headers: { "Authorization": `Bearer ${token}` }
+      });
+      if (!res.ok) {
+        const err = await res.json().catch(() => ({}));
+        toast(err.error || "Failed to build workspace ZIP archive.", "error");
+        return;
+      }
+      const blob = await res.blob();
+      const url = URL.createObjectURL(blob);
+      const safeName = (projectData?.projectName || String(id))
+        .replace(/[^a-zA-Z0-9_-]+/g, "-")
+        .replace(/^-+|-+$/g, "") || String(id);
+      const link = document.createElement("a");
+      link.href = url;
+      link.download = `${safeName}.zip`;
+      document.body.appendChild(link);
+      link.click();
+      link.remove();
+      URL.revokeObjectURL(url);
+      toast(`Downloaded ${safeName}.zip`, "success");
+    } catch (err) {
+      console.error("Error downloading workspace ZIP:", err);
+      toast("Network error while downloading workspace archive.", "error");
+    } finally {
+      setDownloadingZip(false);
     }
   };
 
@@ -337,57 +482,65 @@ export default function RunPipeline() {
     router.push("/login");
   };
 
-  const handleRestart = async () => {
+  const handleRestartClick = () => {
     if (user?.role === "viewer") {
-      alert("Permission Denied: Viewers cannot trigger swarm pipeline restarts.");
+      toast("Permission Denied: Viewers cannot trigger swarm pipeline restarts.", "error");
       return;
     }
-    if (!id || !confirm("Are you sure you want to restart the multi-agent pipeline run? This will clear logs and rebuild code.")) return;
-    
-    const token = localStorage.getItem("token");
-    try {
-      const response = await fetch(`${ORCHESTRATOR_URL}/api/projects/${id}/restart`, {
-        method: "POST",
-        headers: {
-          "Content-Type": "application/json",
-          "Authorization": `Bearer ${token}`
-        },
-        body: JSON.stringify({ useCache })
-      });
-      if (response.ok) {
-        window.location.reload();
-      } else {
-        const errData = await response.json();
-        alert(errData.error || "Failed to restart pipeline.");
-      }
-    } catch (err) {
-      console.error("Error restarting project pipeline:", err);
-    }
+    if (!id) return;
+    setConfirmAction("restart");
   };
 
-  const handleCancel = async () => {
+  const handleCancelClick = () => {
     if (user?.role === "viewer") {
-      alert("Permission Denied: Viewers cannot cancel active swarms.");
+      toast("Permission Denied: Viewers cannot cancel active swarms.", "error");
       return;
     }
-    if (!id || !confirm("Are you sure you want to cancel the running agent swarm pipeline?")) return;
-    
+    if (!id) return;
+    setConfirmAction("cancel");
+  };
+
+  const executeConfirmedAction = async () => {
+    if (!id || !confirmAction) return;
     const token = localStorage.getItem("token");
+    setActionBusy(true);
     try {
-      const response = await fetch(`${ORCHESTRATOR_URL}/api/projects/${id}/cancel`, {
-        method: "POST",
-        headers: {
-          "Authorization": `Bearer ${token}`
+      if (confirmAction === "restart") {
+        const response = await fetch(`${ORCHESTRATOR_URL}/api/projects/${id}/restart`, {
+          method: "POST",
+          headers: {
+            "Content-Type": "application/json",
+            "Authorization": `Bearer ${token}`
+          },
+          body: JSON.stringify({ useCache })
+        });
+        if (response.ok) {
+          setConfirmAction(null);
+          window.location.reload();
+        } else {
+          const errData = await response.json();
+          toast(errData.error || "Failed to restart pipeline.", "error");
         }
-      });
-      if (response.ok) {
-        alert("Pipeline cancellation request submitted.");
       } else {
-        const errData = await response.json();
-        alert(errData.error || "Failed to cancel pipeline.");
+        const response = await fetch(`${ORCHESTRATOR_URL}/api/projects/${id}/cancel`, {
+          method: "POST",
+          headers: {
+            "Authorization": `Bearer ${token}`
+          }
+        });
+        if (response.ok) {
+          setConfirmAction(null);
+          toast("Pipeline cancellation request submitted.", "info");
+        } else {
+          const errData = await response.json();
+          toast(errData.error || "Failed to cancel pipeline.", "error");
+        }
       }
     } catch (err) {
-      console.error("Error cancelling project pipeline:", err);
+      console.error("Error executing pipeline action:", err);
+      toast("Network error communicating with orchestrator.", "error");
+    } finally {
+      setActionBusy(false);
     }
   };
 
@@ -439,10 +592,10 @@ export default function RunPipeline() {
         const matched = projectData?.files?.find(f => f.path === filePath);
         setActiveFile({ path: data.path, content: data.content, size: data.size, tokens: matched?.tokens, costUSD: matched?.costUSD });
       } else {
-        alert("Failed to load file content.");
+        toast("Failed to load file content.", "error");
       }
     } catch (e: any) {
-      alert("Error loading file content: " + e.message);
+      toast("Error loading file content: " + e.message, "error");
     } finally {
       setLoadingFile(false);
     }
@@ -463,12 +616,13 @@ export default function RunPipeline() {
       });
       if (res.ok) {
         setProjectData(prev => prev ? { ...prev, status: "GENERATING" } : null);
+        toast("Specifications approved. Launching contract-first DAG code synthesis.", "success");
       } else {
         const errData = await res.json().catch(() => ({}));
-        alert(errData.error || "Failed to approve planning specifications.");
+        toast(errData.error || "Failed to approve planning specifications.", "error");
       }
     } catch (e: any) {
-      alert("Error approving planning specifications: " + e.message);
+      toast("Error approving planning specifications: " + e.message, "error");
     } finally {
       setApproving(false);
     }
@@ -553,6 +707,8 @@ export default function RunPipeline() {
             vcsRepoUrl: data.vcsRepoUrl || null,
             createdAt: data.createdAt || "",
             status: data.status || "",
+            costInfo: data.costInfo || { promptTokens: 0, completionTokens: 0, costUSD: 0 },
+            contract: data.contract || null,
             files: data.files || []
           });
           if (data.logs && Array.isArray(data.logs) && data.logs.length > 0) {
@@ -649,8 +805,100 @@ export default function RunPipeline() {
     f => f.path.toLowerCase() === "docs/contract.json"
   )?.path;
 
+  const safeRepoUrl = sanitizeExternalUrl(projectData?.vcsRepoUrl);
+  const totalRunTokens = (projectData?.costInfo?.promptTokens || 0) + (projectData?.costInfo?.completionTokens || 0);
+  const totalRunCostUSD = projectData?.costInfo?.costUSD || 0;
+  const existingFileSet = new Set((projectData?.files || []).map((f) => f.path));
+
+  const filteredWorkspaceFiles = (projectData?.files || []).filter((f) =>
+    !fileSearch.trim() || f.path.toLowerCase().includes(fileSearch.trim().toLowerCase())
+  );
+  const categorizedFiles = categorizeWorkspaceFiles(filteredWorkspaceFiles);
+
+  const filteredLogs = logs.filter((log) => {
+    const agentLower = (log.agent || "").toLowerCase();
+    const msgLower = (log.message || "").toLowerCase();
+    const matchesQuery =
+      !logSearch.trim() ||
+      agentLower.includes(logSearch.trim().toLowerCase()) ||
+      msgLower.includes(logSearch.trim().toLowerCase());
+    if (!matchesQuery) return false;
+    if (logFilter === "all") return true;
+    if (logFilter === "errors") return log.type === "error" || log.type === "warning";
+    if (logFilter === "tools") return msgLower.includes("[tool]") || msgLower.includes("tool") || agentLower.includes("tool");
+    if (logFilter === "developer") return agentLower.includes("developer") || agentLower.includes("architect");
+    if (logFilter === "security") return agentLower.includes("security");
+    if (logFilter === "qa") return agentLower.includes("qa") || agentLower.includes("runner");
+    return true;
+  });
+
+  const renderDagWaves = (waves: ContractWaveFile[][]) => (
+    <div className="space-y-3">
+      {waves.map((wave, waveIdx) => (
+        <div key={waveIdx} className="rounded-2xl bg-[#FAFAFC] border border-black/[0.06] p-3.5 space-y-2.5">
+          <div className="flex items-center justify-between">
+            <span className="text-[11px] font-semibold uppercase tracking-wider text-[#0071E3]">
+              Wave {waveIdx + 1}
+            </span>
+            <span className="text-[11px] text-[#86868B] font-mono">
+              {wave.length} {wave.length === 1 ? "file" : "files"} in parallel
+            </span>
+          </div>
+          <div className="grid grid-cols-1 sm:grid-cols-2 gap-2">
+            {wave.map((node) => {
+              const isGenerated = existingFileSet.has(node.path);
+              return (
+                <button
+                  key={node.path}
+                  type="button"
+                  disabled={!isGenerated}
+                  onClick={() => isGenerated && handleOpenFile(node.path)}
+                  className={`text-left p-2.5 rounded-xl border transition-all ${
+                    isGenerated
+                      ? "bg-white border-black/[0.08] hover:border-[#0071E3]/40 cursor-pointer"
+                      : "bg-white/60 border-dashed border-black/[0.08] cursor-default"
+                  }`}
+                >
+                  <div className="flex items-center justify-between gap-2">
+                    <span className="font-mono text-xs font-medium text-[#1D1D1F] truncate">{node.path}</span>
+                    <span className="px-2 py-0.5 rounded-full text-[10px] font-medium bg-[#F5F5F7] text-[#6E6E73] shrink-0">
+                      {node.role}
+                    </span>
+                  </div>
+                  {node.description && (
+                    <p className="text-[11px] text-[#6E6E73] mt-1 line-clamp-1">{node.description}</p>
+                  )}
+                  {node.dependsOn && node.dependsOn.length > 0 && (
+                    <p className="text-[10px] text-[#86868B] font-mono mt-1 truncate">
+                      depends on: {node.dependsOn.join(", ")}
+                    </p>
+                  )}
+                </button>
+              );
+            })}
+          </div>
+        </div>
+      ))}
+    </div>
+  );
+
   return (
     <div className="min-h-screen bg-[#F5F5F7] text-[#1D1D1F] font-sans">
+      <ToastStack toasts={toasts} onDismiss={dismiss} />
+      <ConfirmDialog
+        open={confirmAction !== null}
+        title={confirmAction === "restart" ? "Restart Multi-Agent Pipeline?" : "Cancel Active Swarm Run?"}
+        description={
+          confirmAction === "restart"
+            ? "This will clear existing logs and re-execute the pipeline from the beginning."
+            : "This will request immediate termination of the active swarm pipeline."
+        }
+        confirmLabel={confirmAction === "restart" ? "Restart Pipeline" : "Cancel Swarm"}
+        destructive={confirmAction === "cancel"}
+        busy={actionBusy}
+        onConfirm={executeConfirmedAction}
+        onCancel={() => setConfirmAction(null)}
+      />
       {/* Frosted Apple Header */}
       <header className="border-b border-black/[0.06] bg-white/80 backdrop-blur-xl sticky top-0 z-50 py-3 sm:py-0 min-h-16 flex items-center">
         <div className="max-w-7xl w-full mx-auto px-6 flex flex-col sm:flex-row items-center justify-between gap-4">
@@ -681,14 +929,14 @@ export default function RunPipeline() {
               <span>Use Cache</span>
             </label>
             <button
-              onClick={handleRestart}
+              onClick={handleRestartClick}
               className="px-3.5 py-1.5 text-xs rounded-full bg-[#0071E3] hover:bg-[#0077ED] text-white font-medium transition-all shadow-xs disabled:opacity-50 cursor-pointer"
               disabled={isViewer}
             >
               Restart Swarm
             </button>
             <button
-              onClick={handleCancel}
+              onClick={handleCancelClick}
               className="px-3.5 py-1.5 text-xs rounded-full bg-red-50 hover:bg-red-100 border border-red-200/80 text-red-600 font-medium transition-all disabled:opacity-50 cursor-pointer"
               disabled={isViewer}
             >
@@ -769,6 +1017,14 @@ export default function RunPipeline() {
                     <span className="px-2.5 py-0.5 rounded-full text-xs font-medium bg-[#0071E3]/[0.08] text-[#0071E3] border border-[#0071E3]/15">
                       {projectData.projectScope === "small" ? "Small Scope (2–4 Files)" : projectData.projectScope === "large" ? "Large Scope (9–15 Files)" : "Medium Scope (5–8 Files)"}
                     </span>
+                    {(totalRunTokens > 0 || totalRunCostUSD > 0) && (
+                      <span
+                        className="px-2.5 py-0.5 rounded-full text-xs font-mono font-medium bg-emerald-50 text-emerald-700 border border-emerald-200/80"
+                        title={`Prompt: ${(projectData.costInfo?.promptTokens || 0).toLocaleString()} • Completion: ${(projectData.costInfo?.completionTokens || 0).toLocaleString()}`}
+                      >
+                        ${totalRunCostUSD.toFixed(4)} • {totalRunTokens.toLocaleString()} tok
+                      </span>
+                    )}
                   </div>
                   {projectData.createdAt && (
                     <p className="text-xs text-[#86868B] mt-1.5">
@@ -778,18 +1034,40 @@ export default function RunPipeline() {
                 </div>
 
                 <div className="flex flex-wrap items-center gap-2">
-                  {sanitizeExternalUrl(projectData.vcsRepoUrl) && (
-                    <a
-                      href={sanitizeExternalUrl(projectData.vcsRepoUrl)!}
-                      target="_blank"
-                      rel="noopener noreferrer"
-                      className="inline-flex items-center space-x-1.5 px-3 py-1.5 rounded-full bg-[#1D1D1F] hover:bg-[#333336] text-white text-xs font-medium transition-all shadow-xs cursor-pointer"
+                  {projectData.files && projectData.files.length > 0 && (
+                    <button
+                      type="button"
+                      onClick={handleDownloadZip}
+                      disabled={downloadingZip}
+                      className="inline-flex items-center space-x-1.5 px-3 py-1.5 rounded-full bg-[#0071E3] hover:bg-[#0077ED] text-white text-xs font-medium transition-all shadow-xs disabled:opacity-50 cursor-pointer"
+                      title="Download entire synthesized workspace as a ZIP archive"
                     >
-                      <svg className="w-3.5 h-3.5 fill-current" viewBox="0 0 24 24">
-                        <path d="M12 0C5.37 0 0 5.37 0 12c0 5.31 3.435 9.795 8.205 11.385.6.105.825-.255.825-.57 0-.285-.015-1.23-.015-2.235-3.015.555-3.795-.735-4.035-1.41-.135-.345-.72-1.41-1.23-1.695-.42-.225-1.02-.78-.015-.795.945-.015 1.62.87 1.845 1.23 1.08 1.815 2.805 1.305 3.495.99.105-.78.42-1.305.765-1.605-2.67-.3-5.46-1.335-5.46-5.925 0-1.305.465-2.385 1.23-3.225-.12-.3-.54-1.53.12-3.18 0 0 1.005-.315 3.3 1.23.96-.27 1.98-.405 3-.405s2.04.135 3 .405c2.295-1.56 3.3-1.23 3.3-1.23.66 1.65.24 2.88.12 3.18.765.84 1.23 1.905 1.23 3.225 0 4.605-2.805 5.625-5.475 5.925.435.375.81 1.095.81 2.22 0 1.605-.015 2.895-.015 3.3 0 .315.225.69.825.57A12.02 12.02 0 0024 12c0-6.63-5.37-12-12-12z" />
-                      </svg>
-                      <span>GitHub</span>
-                    </a>
+                      <span>{downloadingZip ? "Archiving…" : "Download .zip"}</span>
+                    </button>
+                  )}
+
+                  {safeRepoUrl && (
+                    <>
+                      <a
+                        href={safeRepoUrl}
+                        target="_blank"
+                        rel="noopener noreferrer"
+                        className="inline-flex items-center space-x-1.5 px-3 py-1.5 rounded-full bg-[#1D1D1F] hover:bg-[#333336] text-white text-xs font-medium transition-all shadow-xs cursor-pointer"
+                      >
+                        <svg className="w-3.5 h-3.5 fill-current" viewBox="0 0 24 24">
+                          <path d="M12 0C5.37 0 0 5.37 0 12c0 5.31 3.435 9.795 8.205 11.385.6.105.825-.255.825-.57 0-.285-.015-1.23-.015-2.235-3.015.555-3.795-.735-4.035-1.41-.135-.345-.72-1.41-1.23-1.695-.42-.225-1.02-.78-.015-.795.945-.015 1.62.87 1.845 1.23 1.08 1.815 2.805 1.305 3.495.99.105-.78.42-1.305.765-1.605-2.67-.3-5.46-1.335-5.46-5.925 0-1.305.465-2.385 1.23-3.225-.12-.3-.54-1.53.12-3.18 0 0 1.005-.315 3.3 1.23.96-.27 1.98-.405 3-.405s2.04.135 3 .405c2.295-1.56 3.3-1.23 3.3-1.23.66 1.65.24 2.88.12 3.18.765.84 1.23 1.905 1.23 3.225 0 4.605-2.805 5.625-5.475 5.925.435.375.81 1.095.81 2.22 0 1.605-.015 2.895-.015 3.3 0 .315.225.69.825.57A12.02 12.02 0 0024 12c0-6.63-5.37-12-12-12z" />
+                        </svg>
+                        <span>GitHub</span>
+                      </a>
+                      <button
+                        type="button"
+                        onClick={() => handleCopyCloneCommand(safeRepoUrl)}
+                        className="px-3 py-1.5 rounded-full bg-[#F5F5F7] hover:bg-[#E8E8ED] border border-black/[0.06] text-[#1D1D1F] text-xs font-medium transition-colors cursor-pointer"
+                        title="Copy git clone command"
+                      >
+                        Copy Clone
+                      </button>
+                    </>
                   )}
 
                   {/* Documentation & License Quick-Access Pills */}
@@ -875,40 +1153,75 @@ export default function RunPipeline() {
                 </div>
               )}
 
-              {/* Synthesized Files */}
+              {/* Categorized Collapsible Workspace File Tree */}
               {projectData.files && projectData.files.length > 0 && (
-                <div className="space-y-2.5">
-                  <div className="flex justify-between items-center">
+                <div className="space-y-3">
+                  <div className="flex flex-wrap justify-between items-center gap-2">
                     <h3 className="text-xs font-medium text-[#86868B] uppercase tracking-wider">
-                      Synthesized Files ({projectData.files.length})
+                      Synthesized Workspace ({projectData.files.length} files)
                     </h3>
                     {projectData.files.length > 6 && (
-                      <button
-                        onClick={() => setShowAllFiles(!showAllFiles)}
-                        className="text-xs font-medium text-[#0071E3] hover:text-[#0077ED] transition-colors cursor-pointer"
-                      >
-                        {showAllFiles ? "Show Less" : `View All (${projectData.files.length})`}
-                      </button>
+                      <input
+                        type="search"
+                        value={fileSearch}
+                        onChange={(e) => setFileSearch(e.target.value)}
+                        placeholder="Filter files…"
+                        className="w-48 bg-[#F5F5F7] border border-transparent focus:bg-white focus:border-[#0071E3] focus:ring-4 focus:ring-[#0071E3]/15 rounded-xl px-3 py-1 text-xs text-[#1D1D1F] placeholder:text-[#86868B] focus:outline-none transition-all"
+                      />
                     )}
                   </div>
-                  <div className="flex flex-wrap gap-2">
-                    {(showAllFiles ? projectData.files : projectData.files.slice(0, 6)).map((file, i) => (
-                      <button
-                        key={i}
-                        onClick={() => handleOpenFile(file.path)}
-                        className="inline-flex items-center space-x-1.5 px-3 py-1.5 rounded-xl bg-[#FAFAFC] hover:bg-[#F5F5F7] border border-black/[0.08] hover:border-[#0071E3]/40 text-xs font-mono text-[#1D1D1F] transition-all cursor-pointer group"
-                        title={`Click to view contents of ${file.path}`}
-                      >
-                        <span className="group-hover:text-[#0071E3] transition-colors">{file.path}</span>
-                        <span className="text-[10px] text-[#86868B] font-sans">({(file.size / 1024).toFixed(1)} KB)</span>
-                        {file.costUSD !== undefined && file.costUSD > 0 && (
-                          <span className="px-1.5 py-0.5 rounded-full bg-emerald-50 text-emerald-700 border border-emerald-200/80 text-[10px] font-mono font-medium">
-                            ${file.costUSD.toFixed(5)}
-                          </span>
-                        )}
-                      </button>
-                    ))}
-                  </div>
+
+                  {categorizedFiles.length === 0 ? (
+                    <p className="text-xs text-[#86868B] py-2">No workspace files match &ldquo;{fileSearch}&rdquo;.</p>
+                  ) : (
+                    <div className="space-y-2">
+                      {categorizedFiles.map((group) => {
+                        const isCollapsed = Boolean(collapsedGroups[group.key]);
+                        return (
+                          <div key={group.key} className="rounded-2xl border border-black/[0.06] bg-[#FAFAFC] overflow-hidden">
+                            <button
+                              type="button"
+                              onClick={() =>
+                                setCollapsedGroups((prev) => ({ ...prev, [group.key]: !prev[group.key] }))
+                              }
+                              className="w-full px-3.5 py-2.5 flex items-center justify-between text-left hover:bg-[#F5F5F7] transition-colors cursor-pointer"
+                            >
+                              <div className="flex items-center gap-2">
+                                <span className="text-[10px] text-[#86868B] w-3">
+                                  {isCollapsed ? "▸" : "▾"}
+                                </span>
+                                <span className="text-xs font-semibold text-[#1D1D1F]">{group.label}</span>
+                              </div>
+                              <span className={`px-2 py-0.5 rounded-full text-[10px] font-semibold border ${group.badgeClass}`}>
+                                {group.files.length}
+                              </span>
+                            </button>
+                            {!isCollapsed && (
+                              <div className="px-3 pb-3 pt-1 flex flex-wrap gap-1.5 border-t border-black/[0.04] bg-white">
+                                {group.files.map((file) => (
+                                  <button
+                                    key={file.path}
+                                    type="button"
+                                    onClick={() => handleOpenFile(file.path)}
+                                    className="inline-flex items-center space-x-1.5 px-2.5 py-1.5 rounded-xl bg-[#FAFAFC] hover:bg-[#F5F5F7] border border-black/[0.07] hover:border-[#0071E3]/40 text-xs font-mono text-[#1D1D1F] transition-all cursor-pointer group"
+                                    title={`Click to view contents of ${file.path}`}
+                                  >
+                                    <span className="group-hover:text-[#0071E3] transition-colors">{file.path}</span>
+                                    <span className="text-[10px] text-[#86868B] font-sans">({(file.size / 1024).toFixed(1)} KB)</span>
+                                    {file.costUSD !== undefined && file.costUSD > 0 && (
+                                      <span className="px-1.5 py-0.5 rounded-full bg-emerald-50 text-emerald-700 border border-emerald-200/80 text-[10px] font-mono font-medium">
+                                        ${file.costUSD.toFixed(5)}
+                                      </span>
+                                    )}
+                                  </button>
+                                ))}
+                              </div>
+                            )}
+                          </div>
+                        );
+                      })}
+                    </div>
+                  )}
                 </div>
               )}
             </div>
@@ -916,7 +1229,7 @@ export default function RunPipeline() {
 
           {/* Approval Action Card when status is AWAITING_APPROVAL */}
           {projectData?.status === "AWAITING_APPROVAL" && (
-            <div className="bg-white border-2 border-[#0071E3]/30 rounded-3xl p-6 sm:p-7 shadow-[0_8px_28px_rgba(0,113,227,0.08)] space-y-4">
+            <div className="bg-white border-2 border-[#0071E3]/30 rounded-3xl p-6 sm:p-7 shadow-[0_8px_28px_rgba(0,113,227,0.08)] space-y-5">
               <div className="flex items-start space-x-4">
                 <div className="w-11 h-11 rounded-2xl bg-[#0071E3]/[0.1] border border-[#0071E3]/20 flex items-center justify-center text-lg text-[#0071E3] font-semibold shrink-0">
                   ✓
@@ -929,10 +1242,27 @@ export default function RunPipeline() {
                     </span>
                   </div>
                   <p className="text-xs text-[#6E6E73] leading-relaxed">
-                    Planning specifications (<code className="text-[#0071E3] font-mono">docs/prd.md</code>, <code className="text-[#0071E3] font-mono">docs/architecture.md</code>, <code className="text-[#0071E3] font-mono">data/database.md</code>, <code className="text-[#0071E3] font-mono">docs/ui_ux.md</code>) are ready. Review the files above and approve to launch contract-first DAG code synthesis.
+                    Planning specifications (<code className="text-[#0071E3] font-mono">docs/prd.md</code>, <code className="text-[#0071E3] font-mono">docs/architecture.md</code>, <code className="text-[#0071E3] font-mono">data/database.md</code>, <code className="text-[#0071E3] font-mono">docs/ui_ux.md</code>) are ready. Review the files and execution DAG below, then approve to launch contract-first code synthesis.
                   </p>
                 </div>
               </div>
+
+              {projectData.contract && projectData.contract.waves.length > 0 && (
+                <div className="space-y-2.5 pt-2 border-t border-black/[0.06]">
+                  <div className="flex items-center justify-between">
+                    <h4 className="text-xs font-medium text-[#86868B] uppercase tracking-wider">
+                      Planned DAG Synthesis Waves ({projectData.contract.waves.length} waves)
+                    </h4>
+                    {projectData.contract.moduleName && (
+                      <span className="text-[11px] font-mono text-[#6E6E73]">
+                        module: {projectData.contract.moduleName}
+                      </span>
+                    )}
+                  </div>
+                  {renderDagWaves(projectData.contract.waves)}
+                </div>
+              )}
+
               <div className="flex flex-wrap items-center gap-4 pt-3 border-t border-black/[0.06]">
                 <button
                   onClick={handleApprove}
@@ -949,6 +1279,31 @@ export default function RunPipeline() {
                   )}
                 </button>
               </div>
+            </div>
+          )}
+
+          {/* Collapsible Architecture DAG Wave Preview (post-approval / completed runs) */}
+          {projectData && projectData.status !== "AWAITING_APPROVAL" && projectData.contract && projectData.contract.waves.length > 0 && (
+            <div className="bg-white border border-black/[0.06] rounded-3xl p-5 sm:p-6 shadow-[0_2px_16px_rgba(0,0,0,0.04)] space-y-4">
+              <button
+                type="button"
+                onClick={() => setDagExpanded((prev) => !prev)}
+                className="w-full flex items-center justify-between text-left cursor-pointer"
+              >
+                <div>
+                  <h2 className="text-base font-semibold tracking-[-0.02em] text-[#1D1D1F]">
+                    Architecture Execution DAG
+                  </h2>
+                  <p className="text-xs text-[#6E6E73] mt-0.5">
+                    {projectData.contract.waves.length} topological waves •{" "}
+                    {projectData.contract.waves.reduce((sum, w) => sum + w.length, 0)} contracted modules
+                  </p>
+                </div>
+                <span className="px-3 py-1 rounded-full bg-[#F5F5F7] text-xs font-medium text-[#1D1D1F]">
+                  {dagExpanded ? "Hide Waves" : "Inspect Waves"}
+                </span>
+              </button>
+              {dagExpanded && renderDagWaves(projectData.contract.waves)}
             </div>
           )}
 
@@ -991,40 +1346,97 @@ export default function RunPipeline() {
               </div>
             )}
 
+            {/* Log Filter Pills & Search */}
+            <div className="flex flex-wrap items-center justify-between gap-2.5 mb-3.5">
+              <div className="flex flex-wrap items-center gap-1.5">
+                {(
+                  [
+                    { key: "all", label: "All" },
+                    { key: "errors", label: "Errors & Warnings" },
+                    { key: "tools", label: "Tools" },
+                    { key: "developer", label: "Developer" },
+                    { key: "security", label: "Security" },
+                    { key: "qa", label: "QA" }
+                  ] as const
+                ).map((pill) => (
+                  <button
+                    key={pill.key}
+                    type="button"
+                    onClick={() => setLogFilter(pill.key)}
+                    className={`px-2.5 py-1 rounded-full text-[11px] font-medium transition-colors cursor-pointer ${
+                      logFilter === pill.key
+                        ? "bg-[#1D1D1F] text-white"
+                        : "bg-[#F5F5F7] text-[#6E6E73] hover:bg-[#E8E8ED] hover:text-[#1D1D1F]"
+                    }`}
+                  >
+                    {pill.label}
+                  </button>
+                ))}
+              </div>
+              <div className="flex items-center gap-2">
+                <input
+                  type="search"
+                  value={logSearch}
+                  onChange={(e) => setLogSearch(e.target.value)}
+                  placeholder="Search logs…"
+                  className="w-44 bg-[#F5F5F7] border border-transparent focus:bg-white focus:border-[#0071E3] focus:ring-4 focus:ring-[#0071E3]/15 rounded-xl px-3 py-1 text-xs text-[#1D1D1F] placeholder:text-[#86868B] focus:outline-none transition-all"
+                />
+                <span className="text-[11px] font-mono text-[#86868B]">
+                  {filteredLogs.length}/{logs.length}
+                </span>
+              </div>
+            </div>
+
             <div 
               ref={logsContainerRef}
               onScroll={handleLogsScroll}
               className="flex-1 bg-[#FAFAFC] rounded-2xl border border-black/[0.06] p-5 font-mono text-xs overflow-y-scroll custom-scrollbar space-y-4 max-h-[520px]"
             >
-              {logs.map((log, index) => (
-                <div key={index} className="space-y-1">
-                  <div className="flex items-center space-x-2 text-[10px]">
-                    <span className="text-[#86868B]">{log.timestamp}</span>
-                    <span className={`font-semibold px-2 py-0.5 rounded-full border ${
-                      log.agent === "Developer Agent" 
-                        ? "bg-blue-50 text-[#0071E3] border-blue-200/80" 
-                        : log.agent === "Security Architect"
-                        ? "bg-purple-50 text-purple-700 border-purple-200/80"
-                        : log.agent === "QA Engineer (Local Runner)" || log.agent === "QA Engineer (Runner)"
-                        ? "bg-amber-50 text-amber-800 border-amber-200/80"
-                        : "bg-white text-[#424245] border-black/[0.08]"
-                    }`}>
-                      {log.agent}
-                    </span>
-                  </div>
-                  <p className={`leading-relaxed whitespace-pre-wrap ${
-                    log.type === "success" 
-                      ? "text-emerald-700" 
-                      : log.type === "error" 
-                      ? "text-red-600 font-medium"
-                      : log.type === "warning"
-                      ? "text-amber-700"
-                      : "text-[#1D1D1F]"
-                  }`}>
-                    {log.message}
-                  </p>
+              {filteredLogs.length === 0 ? (
+                <div className="py-12 text-center font-sans">
+                  <p className="text-sm font-medium text-[#1D1D1F]">No log entries match your filter</p>
+                  <button
+                    type="button"
+                    onClick={() => {
+                      setLogFilter("all");
+                      setLogSearch("");
+                    }}
+                    className="mt-2 text-xs font-medium text-[#0071E3] hover:underline cursor-pointer"
+                  >
+                    Clear log filters
+                  </button>
                 </div>
-              ))}
+              ) : (
+                filteredLogs.map((log, index) => (
+                  <div key={index} className="space-y-1">
+                    <div className="flex items-center space-x-2 text-[10px]">
+                      <span className="text-[#86868B]">{log.timestamp}</span>
+                      <span className={`font-semibold px-2 py-0.5 rounded-full border ${
+                        log.agent === "Developer Agent" 
+                          ? "bg-blue-50 text-[#0071E3] border-blue-200/80" 
+                          : log.agent === "Security Architect"
+                          ? "bg-purple-50 text-purple-700 border-purple-200/80"
+                          : log.agent === "QA Engineer (Local Runner)" || log.agent === "QA Engineer (Runner)"
+                          ? "bg-amber-50 text-amber-800 border-amber-200/80"
+                          : "bg-white text-[#424245] border-black/[0.08]"
+                      }`}>
+                        {log.agent}
+                      </span>
+                    </div>
+                    <p className={`leading-relaxed whitespace-pre-wrap ${
+                      log.type === "success" 
+                        ? "text-emerald-700" 
+                        : log.type === "error" 
+                        ? "text-red-600 font-medium"
+                        : log.type === "warning"
+                        ? "text-amber-700"
+                        : "text-[#1D1D1F]"
+                    }`}>
+                      {log.message}
+                    </p>
+                  </div>
+                ))
+              )}
             </div>
           </div>
         </section>

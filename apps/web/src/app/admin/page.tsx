@@ -3,7 +3,17 @@
 import React, { useState, useEffect } from "react";
 import { useRouter } from "next/navigation";
 import { ORCHESTRATOR_URL } from "@/lib/config";
-import { generateSecureRandomHex, getUserSession, type UserSession } from "@/lib/auth";
+import { getUserSession, type UserSession } from "@/lib/auth";
+import { useToast, ToastStack, ConfirmDialog } from "@/components/AppleFeedback";
+
+interface AdminStats {
+  projectCount: number;
+  runsCount: number;
+  totalCostUSD: number;
+  totalTokens: number;
+  activeProvider?: string;
+  activeModel?: string;
+}
 
 interface Company {
   id: string;
@@ -36,15 +46,23 @@ interface Project {
 export default function AdminDashboard() {
   const router = useRouter();
   const [user, setUser] = useState<UserSession | null>(null);
-  const [apiKey, setApiKey] = useState("valk_live_8f3d...9c2d");
-  const [gitStatus] = useState("Connected (GitHub App)");
+  const [stats, setStats] = useState<AdminStats | null>(null);
   const [selectedModel, setSelectedModel] = useState("claude-sonnet-5");
   const [selectedProvider, setSelectedProvider] = useState("anthropic");
   const [googleApiKey, setGoogleApiKey] = useState("");
   const [anthropicApiKey, setAnthropicApiKey] = useState("");
   const [openaiApiKey, setOpenaiApiKey] = useState("");
+  const [hasGoogleApiKey, setHasGoogleApiKey] = useState(false);
+  const [hasAnthropicApiKey, setHasAnthropicApiKey] = useState(false);
+  const [hasOpenaiApiKey, setHasOpenaiApiKey] = useState(false);
   const [ollamaIp, setOllamaIp] = useState("http://localhost:11434");
   const [settingsLoading, setSettingsLoading] = useState(false);
+
+  // User edit / delete state + Apple feedback
+  const [updatingUserId, setUpdatingUserId] = useState<string | null>(null);
+  const [pendingDeleteUser, setPendingDeleteUser] = useState<DbUser | null>(null);
+  const [deletingUser, setDeletingUser] = useState(false);
+  const { toasts, toast, dismiss } = useToast();
 
   // Companies and Users state
   const [companies, setCompanies] = useState<Company[]>([]);
@@ -77,9 +95,12 @@ export default function AdminDashboard() {
         const data = await response.json();
         setSelectedModel(data.selectedModel);
         setSelectedProvider(data.selectedProvider || "ollama");
-        setGoogleApiKey(data.googleApiKey || "");
-        setAnthropicApiKey(data.anthropicApiKey || "");
-        setOpenaiApiKey(data.openaiApiKey || "");
+        setHasGoogleApiKey(Boolean(data.hasGoogleApiKey));
+        setHasAnthropicApiKey(Boolean(data.hasAnthropicApiKey));
+        setHasOpenaiApiKey(Boolean(data.hasOpenaiApiKey));
+        setGoogleApiKey("");
+        setAnthropicApiKey("");
+        setOpenaiApiKey("");
         setOllamaIp(data.ollamaIp || "http://localhost:11434");
       }
     } catch (err) {
@@ -138,14 +159,16 @@ export default function AdminDashboard() {
         })
       });
       if (response.ok) {
-        alert("System AI Swarm settings updated successfully!");
+        toast("System AI Swarm settings updated successfully.", "success");
+        await fetchSettings(token);
+        await fetchAdminStats(token);
       } else {
         const data = await response.json();
-        alert(data.error || "Failed to update settings.");
+        toast(data.error || "Failed to update settings.", "error");
       }
     } catch (err) {
       console.error("Error saving settings:", err);
-      alert("Error saving settings.");
+      toast("Error saving settings.", "error");
     } finally {
       setSettingsLoading(false);
     }
@@ -171,16 +194,17 @@ export default function AdminDashboard() {
         })
       });
       if (response.ok) {
-        alert("Company created successfully!");
+        toast(`Company "${newCompanyName}" created successfully.`, "success");
         setNewCompanyName("");
         setNewCompanyId("");
         fetchAdminLists(token);
       } else {
         const err = await response.json();
-        alert(err.error || "Failed to create company.");
+        toast(err.error || "Failed to create company.", "error");
       }
     } catch (err) {
       console.error("Error creating company:", err);
+      toast("Network error while creating company.", "error");
     } finally {
       setCreatingCompany(false);
     }
@@ -208,18 +232,74 @@ export default function AdminDashboard() {
         })
       });
       if (response.ok) {
-        alert("User created successfully!");
+        toast(`User "${newUserEmail}" provisioned with ${newUserRole} access.`, "success");
         setNewUserEmail("");
         setNewUserName("");
         fetchAdminLists(token);
       } else {
         const err = await response.json();
-        alert(err.error || "Failed to create user.");
+        toast(err.error || "Failed to create user.", "error");
       }
     } catch (err) {
       console.error("Error creating user:", err);
+      toast("Network error while creating user.", "error");
     } finally {
       setCreatingUser(false);
+    }
+  };
+
+  const handleUpdateUserRole = async (targetUser: DbUser, newRole: string) => {
+    const token = localStorage.getItem("token");
+    if (!token) return;
+    setUpdatingUserId(targetUser.id);
+    try {
+      const response = await fetch(`${ORCHESTRATOR_URL}/api/admin/users/${targetUser.id}`, {
+        method: "PATCH",
+        headers: {
+          "Content-Type": "application/json",
+          "Authorization": `Bearer ${token}`
+        },
+        body: JSON.stringify({ role: newRole })
+      });
+      if (response.ok) {
+        const updated = await response.json();
+        setUsersList((prev) => prev.map((u) => (u.id === targetUser.id ? updated : u)));
+        toast(`Updated ${targetUser.email} role to ${newRole}.`, "success");
+      } else {
+        const err = await response.json();
+        toast(err.error || "Failed to update user role.", "error");
+      }
+    } catch (err) {
+      console.error("Error updating user role:", err);
+      toast("Network error while updating user role.", "error");
+    } finally {
+      setUpdatingUserId(null);
+    }
+  };
+
+  const handleConfirmDeleteUser = async () => {
+    if (!pendingDeleteUser) return;
+    const token = localStorage.getItem("token");
+    if (!token) return;
+    setDeletingUser(true);
+    try {
+      const response = await fetch(`${ORCHESTRATOR_URL}/api/admin/users/${pendingDeleteUser.id}`, {
+        method: "DELETE",
+        headers: { "Authorization": `Bearer ${token}` }
+      });
+      if (response.ok) {
+        setUsersList((prev) => prev.filter((u) => u.id !== pendingDeleteUser.id));
+        toast(`Removed user ${pendingDeleteUser.email}.`, "success");
+        setPendingDeleteUser(null);
+      } else {
+        const err = await response.json();
+        toast(err.error || "Failed to delete user.", "error");
+      }
+    } catch (err) {
+      console.error("Error deleting user:", err);
+      toast("Network error while deleting user.", "error");
+    } finally {
+      setDeletingUser(false);
     }
   };
 
@@ -244,14 +324,7 @@ export default function AdminDashboard() {
     }
   };
 
-  const rotateApiKey = () => {
-    const prefix = generateSecureRandomHex(3);
-    const suffix = generateSecureRandomHex(2);
-    setApiKey(`valk_live_${prefix}...${suffix}`);
-    alert("Mock API Key Rotated successfully!");
-  };
-
-  const verifyAdminSession = async (token: string) => {
+  const fetchAdminStats = async (token: string) => {
     try {
       const response = await fetch(`${ORCHESTRATOR_URL}/api/admin/stats`, {
         headers: {
@@ -260,9 +333,21 @@ export default function AdminDashboard() {
       });
       if (response.status === 401 || response.status === 403) {
         router.push("/dashboard");
+        return;
+      }
+      if (response.ok) {
+        const data = await response.json();
+        setStats({
+          projectCount: Number(data.projectCount) || 0,
+          runsCount: Number(data.runsCount) || 0,
+          totalCostUSD: Number(data.totalCostUSD) || 0,
+          totalTokens: Number(data.totalTokens) || 0,
+          activeProvider: data.activeProvider,
+          activeModel: data.activeModel
+        });
       }
     } catch (err) {
-      console.error("Error verifying admin session:", err);
+      console.error("Error fetching admin stats:", err);
     }
   };
 
@@ -273,7 +358,6 @@ export default function AdminDashboard() {
       return;
     }
     if (session.role !== "admin") {
-      alert("Forbidden: Admin privileges are required to access this panel.");
       router.push("/dashboard");
       return;
     }
@@ -281,7 +365,7 @@ export default function AdminDashboard() {
 
     const token = localStorage.getItem("token");
     if (token) {
-      void verifyAdminSession(token);
+      void fetchAdminStats(token);
       void fetchSettings(token);
       void fetchAdminLists(token);
     }
@@ -308,6 +392,21 @@ export default function AdminDashboard() {
 
   return (
     <div className="min-h-screen bg-[#F5F5F7] text-[#1D1D1F] font-sans">
+      <ToastStack toasts={toasts} onDismiss={dismiss} />
+      <ConfirmDialog
+        open={Boolean(pendingDeleteUser)}
+        title="Remove Provisioned User?"
+        description={
+          pendingDeleteUser
+            ? `Are you sure you want to remove ${pendingDeleteUser.email} from ${pendingDeleteUser.tenant?.name || pendingDeleteUser.tenantId}? They will immediately lose access.`
+            : ""
+        }
+        confirmLabel="Remove User"
+        destructive
+        busy={deletingUser}
+        onConfirm={handleConfirmDeleteUser}
+        onCancel={() => setPendingDeleteUser(null)}
+      />
       {/* Frosted Apple Navigation Header */}
       <header className="border-b border-black/[0.06] bg-white/80 backdrop-blur-xl sticky top-0 z-50 py-3 sm:py-0 min-h-16 flex items-center">
         <div className="max-w-7xl w-full mx-auto px-6 flex flex-col sm:flex-row items-center justify-between gap-4">
@@ -345,31 +444,53 @@ export default function AdminDashboard() {
       {/* Main Content */}
       <main className="max-w-7xl mx-auto px-6 py-10 space-y-8">
 
-        {/* Row 1: Repository Authorization & API Secret Key */}
-        <section className="grid grid-cols-1 lg:grid-cols-2 gap-6">
-          <div className="bg-white border border-black/[0.06] rounded-3xl p-6 shadow-[0_2px_16px_rgba(0,0,0,0.04)] flex flex-col justify-between">
+        {/* Row 1: Live Platform Telemetry KPIs */}
+        <section className="space-y-4">
+          <div className="flex flex-wrap items-center justify-between gap-3">
             <div>
-              <h3 className="text-xs font-medium text-[#86868B] uppercase tracking-wider mb-1.5">Repository Authorization</h3>
-              <p className="text-xl font-semibold text-emerald-700">{gitStatus}</p>
+              <h1 className="text-2xl font-semibold tracking-[-0.025em] text-[#1D1D1F]">Platform Telemetry</h1>
+              <p className="text-xs text-[#6E6E73] mt-0.5">Live orchestrator usage aggregated from persisted project and swarm run records.</p>
             </div>
-            <div className="mt-4 text-xs text-[#6E6E73]">
-              <p>Repository connection is active. Commits and issues will be posted on behalf of Valkyrie.</p>
+            <div className="inline-flex items-center gap-2 px-3.5 py-1.5 rounded-full bg-white border border-black/[0.06] shadow-xs text-xs">
+              <span className="w-2 h-2 rounded-full bg-emerald-500" />
+              <span className="text-[#6E6E73]">Active Engine:</span>
+              <span className="font-mono font-semibold text-[#1D1D1F]">
+                {(stats?.activeProvider || selectedProvider).toUpperCase()} / {stats?.activeModel || selectedModel}
+              </span>
             </div>
           </div>
 
-          <div className="bg-white border border-black/[0.06] rounded-3xl p-6 shadow-[0_2px_16px_rgba(0,0,0,0.04)] flex flex-col justify-between">
-            <div>
-              <h3 className="text-xs font-medium text-[#86868B] uppercase tracking-wider mb-1.5">API Secret Key</h3>
-              <p className="text-xl font-mono font-semibold text-[#1D1D1F]">{apiKey}</p>
+          <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-4 gap-5">
+            <div className="bg-white border border-black/[0.06] rounded-3xl p-6 shadow-[0_2px_16px_rgba(0,0,0,0.04)]">
+              <h3 className="text-xs font-medium text-[#86868B] uppercase tracking-wider">Total Projects</h3>
+              <p className="text-3xl font-semibold tracking-tight text-[#1D1D1F] mt-2">
+                {stats ? stats.projectCount.toLocaleString() : "—"}
+              </p>
+              <p className="text-xs text-[#6E6E73] mt-1.5">Across {companies.length} registered {companies.length === 1 ? "company" : "companies"}</p>
             </div>
-            <div className="mt-4 text-xs">
-              <button
-                type="button"
-                onClick={rotateApiKey}
-                className="text-[#0071E3] hover:text-[#0077ED] hover:underline cursor-pointer font-medium"
-              >
-                Rotate API key
-              </button>
+
+            <div className="bg-white border border-black/[0.06] rounded-3xl p-6 shadow-[0_2px_16px_rgba(0,0,0,0.04)]">
+              <h3 className="text-xs font-medium text-[#86868B] uppercase tracking-wider">Pipeline Runs</h3>
+              <p className="text-3xl font-semibold tracking-tight text-[#1D1D1F] mt-2">
+                {stats ? stats.runsCount.toLocaleString() : "—"}
+              </p>
+              <p className="text-xs text-[#6E6E73] mt-1.5">Tracked multi-agent executions</p>
+            </div>
+
+            <div className="bg-white border border-black/[0.06] rounded-3xl p-6 shadow-[0_2px_16px_rgba(0,0,0,0.04)]">
+              <h3 className="text-xs font-medium text-[#86868B] uppercase tracking-wider">Total Tokens</h3>
+              <p className="text-3xl font-semibold tracking-tight text-[#0071E3] mt-2 font-mono">
+                {stats ? stats.totalTokens.toLocaleString() : "—"}
+              </p>
+              <p className="text-xs text-[#6E6E73] mt-1.5">Prompt &amp; completion tokens</p>
+            </div>
+
+            <div className="bg-white border border-black/[0.06] rounded-3xl p-6 shadow-[0_2px_16px_rgba(0,0,0,0.04)]">
+              <h3 className="text-xs font-medium text-[#86868B] uppercase tracking-wider">Estimated Spend</h3>
+              <p className="text-3xl font-semibold tracking-tight text-emerald-700 mt-2 font-mono">
+                {stats ? `$${stats.totalCostUSD.toFixed(4)}` : "—"}
+              </p>
+              <p className="text-xs text-[#6E6E73] mt-1.5">Cumulative LLM inference cost</p>
             </div>
           </div>
         </section>
@@ -442,36 +563,60 @@ export default function AdminDashboard() {
               <div className="grid grid-cols-1 gap-4">
                 {selectedProvider === "google" && (
                   <div>
-                    <label className="block text-xs font-medium text-[#6E6E73] mb-1.5">Google API Key</label>
+                    <div className="flex items-center justify-between mb-1.5">
+                      <label className="block text-xs font-medium text-[#6E6E73]">Google API Key</label>
+                      {hasGoogleApiKey && (
+                        <span className="inline-flex items-center gap-1.5 px-2.5 py-0.5 rounded-full bg-emerald-50 border border-emerald-200/80 text-[11px] font-medium text-emerald-700">
+                          <span className="w-1.5 h-1.5 rounded-full bg-emerald-500" />
+                          Configured
+                        </span>
+                      )}
+                    </div>
                     <input
                       type="password"
                       value={googleApiKey}
                       onChange={(e) => setGoogleApiKey(e.target.value)}
-                      placeholder="AIzaSy..."
+                      placeholder={hasGoogleApiKey ? "Configured — leave blank to keep existing key, or enter new key" : "AIzaSy..."}
                       className={`${inputClass} font-mono`}
                     />
                   </div>
                 )}
                 {selectedProvider === "anthropic" && (
                   <div>
-                    <label className="block text-xs font-medium text-[#6E6E73] mb-1.5">Anthropic API Key</label>
+                    <div className="flex items-center justify-between mb-1.5">
+                      <label className="block text-xs font-medium text-[#6E6E73]">Anthropic API Key</label>
+                      {hasAnthropicApiKey && (
+                        <span className="inline-flex items-center gap-1.5 px-2.5 py-0.5 rounded-full bg-emerald-50 border border-emerald-200/80 text-[11px] font-medium text-emerald-700">
+                          <span className="w-1.5 h-1.5 rounded-full bg-emerald-500" />
+                          Configured
+                        </span>
+                      )}
+                    </div>
                     <input
                       type="password"
                       value={anthropicApiKey}
                       onChange={(e) => setAnthropicApiKey(e.target.value)}
-                      placeholder="sk-ant-..."
+                      placeholder={hasAnthropicApiKey ? "Configured — leave blank to keep existing key, or enter new key" : "sk-ant-..."}
                       className={`${inputClass} font-mono`}
                     />
                   </div>
                 )}
                 {selectedProvider === "openai" && (
                   <div>
-                    <label className="block text-xs font-medium text-[#6E6E73] mb-1.5">OpenAI API Key</label>
+                    <div className="flex items-center justify-between mb-1.5">
+                      <label className="block text-xs font-medium text-[#6E6E73]">OpenAI API Key</label>
+                      {hasOpenaiApiKey && (
+                        <span className="inline-flex items-center gap-1.5 px-2.5 py-0.5 rounded-full bg-emerald-50 border border-emerald-200/80 text-[11px] font-medium text-emerald-700">
+                          <span className="w-1.5 h-1.5 rounded-full bg-emerald-500" />
+                          Configured
+                        </span>
+                      )}
+                    </div>
                     <input
                       type="password"
                       value={openaiApiKey}
                       onChange={(e) => setOpenaiApiKey(e.target.value)}
-                      placeholder="sk-..."
+                      placeholder={hasOpenaiApiKey ? "Configured — leave blank to keep existing key, or enter new key" : "sk-..."}
                       className={`${inputClass} font-mono`}
                     />
                   </div>
@@ -634,21 +779,43 @@ export default function AdminDashboard() {
 
             <div className="border-t border-black/[0.06] pt-4">
               <h3 className="text-xs font-medium text-[#86868B] uppercase tracking-wider mb-3">Provisioned Users</h3>
-              <div className="max-h-[220px] overflow-y-auto custom-scrollbar space-y-2 pr-1">
-                {usersList.map((u) => (
-                  <div key={u.id} className="flex justify-between items-center bg-[#FAFAFC] border border-black/[0.06] p-3 rounded-xl text-xs">
-                    <div>
-                      <p className="font-semibold text-[#1D1D1F]">{u.email}</p>
-                      {u.name && <p className="text-[11px] text-[#6E6E73]">{u.name}</p>}
+              <div className="max-h-[260px] overflow-y-auto custom-scrollbar space-y-2 pr-1">
+                {usersList.map((u) => {
+                  const isSelf = u.email === user?.username || u.id === user?.username;
+                  return (
+                    <div key={u.id} className="flex flex-wrap justify-between items-center gap-2 bg-[#FAFAFC] border border-black/[0.06] p-3 rounded-xl text-xs">
+                      <div className="min-w-0">
+                        <p className="font-semibold text-[#1D1D1F] truncate">{u.email}</p>
+                        <p className="text-[11px] text-[#6E6E73] truncate">
+                          {u.name ? `${u.name} • ` : ""}<span className="font-mono text-[#86868B]">{u.tenant?.name || u.tenantId}</span>
+                        </p>
+                      </div>
+                      <div className="flex items-center gap-2 shrink-0">
+                        <select
+                          aria-label={`Role for ${u.email}`}
+                          value={u.role}
+                          disabled={updatingUserId === u.id}
+                          onChange={(e) => handleUpdateUserRole(u, e.target.value)}
+                          className="bg-white border border-[#D2D2D7] rounded-full px-2.5 py-1 text-[11px] font-medium text-[#1D1D1F] focus:outline-none focus:border-[#0071E3] disabled:opacity-50 cursor-pointer"
+                        >
+                          <option value="user">user</option>
+                          <option value="developer">developer</option>
+                          <option value="admin">admin</option>
+                          <option value="viewer">viewer</option>
+                        </select>
+                        <button
+                          type="button"
+                          disabled={isSelf}
+                          onClick={() => setPendingDeleteUser(u)}
+                          title={isSelf ? "Cannot delete your active admin account" : `Remove ${u.email}`}
+                          className="px-2 py-1 rounded-full text-[11px] font-medium text-[#86868B] hover:text-red-600 hover:bg-red-50 transition-colors disabled:opacity-30 disabled:cursor-not-allowed cursor-pointer"
+                        >
+                          Remove
+                        </button>
+                      </div>
                     </div>
-                    <div className="text-right">
-                      <span className="text-[10px] uppercase font-semibold px-2 py-0.5 rounded-full bg-[#0071E3]/[0.08] border border-[#0071E3]/20 text-[#0071E3] font-mono mr-2">
-                        {u.role}
-                      </span>
-                      <span className="font-mono text-[11px] text-[#86868B]">{u.tenant?.name || u.tenantId}</span>
-                    </div>
-                  </div>
-                ))}
+                  );
+                })}
               </div>
             </div>
           </div>

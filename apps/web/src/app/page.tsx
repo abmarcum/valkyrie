@@ -52,12 +52,6 @@ export default function Home() {
           >
             Launch Builder Dashboard
           </a>
-          <a
-            href="/admin"
-            className="px-7 py-3.5 rounded-full bg-[#F5F5F7] hover:bg-[#E8E8ED] active:scale-[0.98] text-[#1D1D1F] font-medium transition-all flex items-center justify-center text-base"
-          >
-            Admin Control Panel
-          </a>
         </div>
 
         {/* Workflow Strip */}
@@ -92,8 +86,8 @@ export default function Home() {
         <div className="max-w-6xl mx-auto px-6 flex flex-col sm:flex-row items-center justify-between gap-4">
           <p>© 2026 Valkyrie Inc. All rights reserved.</p>
           <div className="flex space-x-6">
-            <a href="https://github.com" target="_blank" rel="noopener noreferrer" className="hover:text-[#1D1D1F] transition-colors">GitHub App</a>
-            <a href="/admin" className="hover:text-[#1D1D1F] transition-colors">Telemetry Specs</a>
+            <a href="/login" className="hover:text-[#1D1D1F] transition-colors">Sign In</a>
+            <a href="/dashboard" className="hover:text-[#1D1D1F] transition-colors">Workspace</a>
           </div>
         </div>
       </footer>
