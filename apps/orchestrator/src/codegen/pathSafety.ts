@@ -1,3 +1,4 @@
+import fs from "fs";
 import path from "path";
 
 export function isValidProjectId(id: unknown): id is string {
@@ -16,6 +17,65 @@ export function resolveSafePath(baseDir: string, ...segments: string[]): string 
     return null;
   }
   return resolvedTarget;
+}
+
+/**
+ * Resolves a path strictly inside baseDir AND verifies that neither the target nor any
+ * existing ancestor directory is a symlink escaping outside realpath(baseDir).
+ */
+export function resolveSafePathNoSymlink(baseDir: string, ...segments: string[]): string | null {
+  const lexical = resolveSafePath(baseDir, ...segments);
+  if (!lexical) return null;
+
+  const resolvedBase = path.resolve(baseDir);
+  let realBase: string;
+  try {
+    realBase = fs.existsSync(resolvedBase) ? fs.realpathSync(resolvedBase) : resolvedBase;
+  } catch {
+    return null;
+  }
+
+  // Reject if target itself exists as a symlink
+  try {
+    if (fs.existsSync(lexical)) {
+      const lstat = fs.lstatSync(lexical);
+      if (lstat.isSymbolicLink()) return null;
+      const realTarget = fs.realpathSync(lexical);
+      if (!realTarget.startsWith(realBase + path.sep)) {
+        return null;
+      }
+      return lexical;
+    }
+  } catch {
+    return null;
+  }
+
+  // For not-yet-created targets, verify the nearest existing ancestor stays within realBase
+  let probe = path.dirname(lexical);
+  while (probe && probe.startsWith(resolvedBase) && probe !== resolvedBase) {
+    if (fs.existsSync(probe)) {
+      try {
+        if (fs.lstatSync(probe).isSymbolicLink()) return null;
+        const realProbe = fs.realpathSync(probe);
+        if (realProbe !== realBase && !realProbe.startsWith(realBase + path.sep)) {
+          return null;
+        }
+        break;
+      } catch {
+        return null;
+      }
+    }
+    const parent = path.dirname(probe);
+    if (parent === probe) break;
+    probe = parent;
+  }
+
+  return lexical;
+}
+
+export function isGitInternalPath(relPath: string): boolean {
+  const normalized = relPath.replace(/\\/g, "/").replace(/^\.\/+/, "");
+  return normalized === ".git" || normalized.startsWith(".git/") || normalized.includes("/.git/");
 }
 
 export function extractJsonBlock(str: string): string {
