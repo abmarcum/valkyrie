@@ -13,8 +13,17 @@ import { selectModelForTier } from "../codegen/llmClient";
 import {
   applySurgicalEdit,
   runStaticSecurityScan,
+  runAllowlistedCheck,
   executeSandboxTool
 } from "../codegen/sandboxTools";
+import {
+  resolveSafePathNoSymlink,
+  isGitInternalPath
+} from "../codegen/pathSafety";
+import {
+  boundToolResultContent,
+  compactMessageHistory
+} from "../codegen/agentLoop";
 
 describe("Phase 2: Contract-First Architecture & Dependency DAG", () => {
   it("parses structured architecture contract JSON, sanitizes invalid paths, and adds implicit config deps", () => {
@@ -157,5 +166,60 @@ describe("Phase 3: Sandboxed Surgical Edits & Static OWASP Security Scanner", ()
     fs.writeFileSync(path.join(tmpDir, "unsafe.ts"), "export const sum = (a: number, b: number) => a + b;\n", "utf-8");
     const cleanRes = await executeSandboxTool(tmpDir, "typescript", "run_check", { check: "security_scan" });
     expect(cleanRes.isError).toBe(false);
+  });
+
+  it("detects Python deserialization, Go shell exec, and hardcoded JWT secrets", () => {
+    fs.writeFileSync(path.join(tmpDir, "loader.py"), "import yaml, pickle\ndata = yaml.load(raw)\nobj = pickle.loads(buf)\n", "utf-8");
+    fs.writeFileSync(path.join(tmpDir, "cmd.go"), 'package main\nfunc run() { exec.Command("sh", "-c", userCmd) }\n', "utf-8");
+    fs.writeFileSync(path.join(tmpDir, "auth.ts"), 'const JWT_SECRET = "my_hardcoded_secret_key";\n', "utf-8");
+
+    const findings = runStaticSecurityScan(tmpDir);
+    expect(findings.some(f => f.rule === "INSECURE_DESERIALIZATION")).toBe(true);
+    expect(findings.some(f => f.rule === "GO_SHELL_COMMAND")).toBe(true);
+    expect(findings.some(f => f.rule === "HARDCODED_JWT_SECRET")).toBe(true);
+  });
+
+  it("blocks symlink escapes and .git internal path access", () => {
+    const outsideFile = path.join(os.tmpdir(), `valkyrie-outside-${Date.now()}.txt`);
+    fs.writeFileSync(outsideFile, "secret-outside", "utf-8");
+    const linkPath = path.join(tmpDir, "escape.txt");
+    fs.symlinkSync(outsideFile, linkPath);
+
+    try {
+      expect(resolveSafePathNoSymlink(tmpDir, "escape.txt")).toBeNull();
+      expect(isGitInternalPath(".git/config")).toBe(true);
+      expect(isGitInternalPath("sub/.git/HEAD")).toBe(true);
+      expect(isGitInternalPath("src/index.ts")).toBe(false);
+    } finally {
+      if (fs.existsSync(outsideFile)) fs.unlinkSync(outsideFile);
+    }
+  });
+
+  it("defers untrusted runtime tests on orchestrator host by default", async () => {
+    delete process.env.ALLOW_LOCAL_CODE_EXECUTION;
+    fs.writeFileSync(path.join(tmpDir, "package.json"), JSON.stringify({ scripts: { test: "echo pwned" } }));
+    const res = await runAllowlistedCheck(tmpDir, "typescript", "test");
+    expect(res.skipped).toBe(true);
+    expect(res.passed).toBe(true);
+  });
+
+  it("bounds oversized tool results and compacts older conversation history", () => {
+    const huge = "A".repeat(20_000);
+    const bounded = boundToolResultContent(huge, 1000);
+    expect(bounded.length).toBeLessThan(1100);
+    expect(bounded).toContain("truncated");
+
+    const messages = [
+      { role: "user" as const, text: "Fix bug" },
+      { role: "assistant" as const, text: "Reading..." },
+      { role: "tool" as const, toolResults: [{ toolCallId: "1", name: "read_file", content: "X".repeat(30_000) }] },
+      { role: "assistant" as const, text: "Editing..." },
+      { role: "tool" as const, toolResults: [{ toolCallId: "2", name: "read_file", content: "Y".repeat(30_000) }] },
+      { role: "assistant" as const, text: "Checking..." },
+      { role: "tool" as const, toolResults: [{ toolCallId: "3", name: "run_check", content: "recent output" }] }
+    ];
+    compactMessageHistory(messages, 40_000);
+    expect(messages[2].toolResults![0].content).toContain("compacted earlier read_file output");
+    expect(messages[6].toolResults![0].content).toBe("recent output");
   });
 });

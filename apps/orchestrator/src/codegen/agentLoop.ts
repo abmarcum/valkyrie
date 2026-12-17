@@ -36,6 +36,43 @@ export interface AgentLoopResult {
   usedFallback: boolean;
 }
 
+const MAX_TOOL_RESULT_CHARS = 12_000;
+const MAX_HISTORY_CHARS = 48_000;
+const READ_ONLY_TOOLS = new Set(["list_files", "read_file"]);
+
+export function boundToolResultContent(content: string, maxChars: number = MAX_TOOL_RESULT_CHARS): string {
+  if (!content || content.length <= maxChars) return content;
+  const headChars = Math.floor(maxChars * 0.7);
+  const tailChars = maxChars - headChars - 80;
+  return `${content.slice(0, headChars)}\n\n...[truncated ${content.length - headChars - tailChars} chars]...\n\n${content.slice(-tailChars)}`;
+}
+
+export function compactMessageHistory(messages: AgentToolTurnMessage[], maxTotalChars: number = MAX_HISTORY_CHARS): void {
+  const estimateSize = () =>
+    messages.reduce((sum, m) => {
+      let len = m.text?.length || 0;
+      if (m.toolResults) {
+        for (const tr of m.toolResults) len += tr.content.length;
+      }
+      return sum + len;
+    }, 0);
+
+  if (estimateSize() <= maxTotalChars) return;
+
+  // Compact older tool results while preserving the initial prompt (index 0) and the most recent 4 messages verbatim
+  const preserveFrom = Math.max(1, messages.length - 4);
+  for (let i = 1; i < preserveFrom && estimateSize() > maxTotalChars; i++) {
+    const msg = messages[i];
+    if (msg.role === "tool" && msg.toolResults) {
+      msg.toolResults = msg.toolResults.map(tr =>
+        tr.content.length > 600
+          ? { ...tr, content: `${tr.content.slice(0, 400)}\n...[compacted earlier ${tr.name} output (${tr.content.length} chars)]` }
+          : tr
+      );
+    }
+  }
+}
+
 /**
  * Phase 3: Tool-using agentic coding & surgical repair loop.
  * The agent inspects workspace files via read_file/list_files, applies surgical diffs via edit_file,
@@ -75,6 +112,8 @@ export async function runToolUsingAgentLoop(options: AgentLoopOptions): Promise<
         throw new Error("SWARM_CANCELLED");
       }
       turnsUsed = turn;
+
+      compactMessageHistory(messages);
 
       const response = await callLlmWithTools({
         config: providerConfig,
@@ -127,27 +166,47 @@ export async function runToolUsingAgentLoop(options: AgentLoopOptions): Promise<
         isError?: boolean;
       }> = [];
 
-      for (const tc of response.toolCalls) {
-        if (isCancelled()) {
-          throw new Error("SWARM_CANCELLED");
-        }
-        const targetHint = tc.input?.path || tc.input?.check || "";
-        await addLog(
-          agentName,
-          `[Tool ${turn}/${maxTurns}] ${tc.name}(${targetHint})`,
-          "info"
-        );
+      // Execute read-only tool batches concurrently for lower latency; serialize mutating/check calls
+      const allReadOnly = response.toolCalls.length > 1 && response.toolCalls.every(tc => READ_ONLY_TOOLS.has(tc.name));
 
-        const execRes = await executeSandboxTool(projectDir, language, tc.name, tc.input);
-        if (execRes.modifiedFile) {
-          modifiedFiles.add(execRes.modifiedFile);
+      if (allReadOnly) {
+        const parallelResults = await Promise.all(
+          response.toolCalls.map(async (tc) => {
+            const targetHint = tc.input?.path || tc.input?.check || "";
+            await addLog(agentName, `[Tool ${turn}/${maxTurns}] ${tc.name}(${targetHint})`, "info");
+            const execRes = await executeSandboxTool(projectDir, language, tc.name, tc.input);
+            return {
+              toolCallId: tc.id,
+              name: tc.name,
+              content: boundToolResultContent(execRes.content),
+              isError: execRes.isError
+            };
+          })
+        );
+        toolResults.push(...parallelResults);
+      } else {
+        for (const tc of response.toolCalls) {
+          if (isCancelled()) {
+            throw new Error("SWARM_CANCELLED");
+          }
+          const targetHint = tc.input?.path || tc.input?.check || "";
+          await addLog(
+            agentName,
+            `[Tool ${turn}/${maxTurns}] ${tc.name}(${targetHint})`,
+            "info"
+          );
+
+          const execRes = await executeSandboxTool(projectDir, language, tc.name, tc.input);
+          if (execRes.modifiedFile) {
+            modifiedFiles.add(execRes.modifiedFile);
+          }
+          toolResults.push({
+            toolCallId: tc.id,
+            name: tc.name,
+            content: boundToolResultContent(execRes.content),
+            isError: execRes.isError
+          });
         }
-        toolResults.push({
-          toolCallId: tc.id,
-          name: tc.name,
-          content: execRes.content,
-          isError: execRes.isError
-        });
       }
 
       messages.push({

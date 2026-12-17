@@ -20,6 +20,15 @@ function debugLog(message: string) {
   process.stderr.write(`[MCP Server Debug] ${message}\n`);
 }
 
+const MAX_STDIN_BUFFER_BYTES = 2 * 1024 * 1024; // 2 MB
+const MAX_MCP_READ_CHARS = 32_000;
+const MAX_MCP_FILE_BYTES = 512 * 1024;
+
+function isGitInternalPath(relPath: string): boolean {
+  const normalized = relPath.replace(/\\/g, "/").replace(/^\.\/+/, "");
+  return normalized === ".git" || normalized.startsWith(".git/") || normalized.includes("/.git/");
+}
+
 export function startMcpServer() {
   debugLog("Starting Valkyrie QA Runner MCP Server over stdio...");
 
@@ -27,6 +36,12 @@ export function startMcpServer() {
 
   process.stdin.on("data", (chunk) => {
     buffer += chunk.toString();
+    if (Buffer.byteLength(buffer, "utf-8") > MAX_STDIN_BUFFER_BYTES) {
+      debugLog("Incoming JSON-RPC stdin buffer exceeded 2 MB limit; clearing malformed buffer.");
+      buffer = "";
+      sendResponse(null, undefined, { code: -32600, message: "Request exceeds maximum buffer size." });
+      return;
+    }
     let lineEndIndex;
     while ((lineEndIndex = buffer.indexOf("\n")) !== -1) {
       const line = buffer.substring(0, lineEndIndex).trim();
@@ -228,7 +243,8 @@ async function handleToolCall(name: string, args: any): Promise<any> {
         if (entry === ".git" || entry === "node_modules" || entry === "build") continue;
         const full = path.join(dir, entry);
         const rel = relBase ? `${relBase}/${entry}` : entry;
-        const st = fs.statSync(full);
+        const st = fs.lstatSync(full);
+        if (st.isSymbolicLink()) continue;
         if (st.isDirectory()) walk(full, rel);
         else if (st.isFile()) collected.push(`${rel} (${st.size} bytes)`);
       }
@@ -242,14 +258,24 @@ async function handleToolCall(name: string, args: any): Promise<any> {
 
   if (name === "read_file") {
     const relPath = String(args?.path || "").trim();
+    if (!relPath || isGitInternalPath(relPath)) {
+      return { content: [{ type: "text", text: `Invalid path: ${relPath}` }], isError: true };
+    }
     const safeFile = resolveSafePath(sandboxDir, relPath);
     if (!safeFile || !fs.existsSync(safeFile)) {
       return { content: [{ type: "text", text: `File not found or invalid path: ${relPath}` }], isError: true };
     }
+    const st = fs.lstatSync(safeFile);
+    if (!st.isFile()) {
+      return { content: [{ type: "text", text: `Path is not a regular file: ${relPath}` }], isError: true };
+    }
     const lines = fs.readFileSync(safeFile, "utf-8").split(/\r?\n/);
     const start = Math.max(1, Number(args?.startLine) || 1);
     const end = Math.min(lines.length, Number(args?.endLine) || Math.min(lines.length, start + 249));
-    const slice = lines.slice(start - 1, end).map((l, idx) => `${start + idx}: ${l}`).join("\n");
+    let slice = lines.slice(start - 1, end).map((l, idx) => `${start + idx}: ${l}`).join("\n");
+    if (slice.length > MAX_MCP_READ_CHARS) {
+      slice = slice.slice(0, MAX_MCP_READ_CHARS) + "\n...[truncated]";
+    }
     return { content: [{ type: "text", text: slice }], isError: false };
   }
 
@@ -257,9 +283,16 @@ async function handleToolCall(name: string, args: any): Promise<any> {
     const relPath = String(args?.path || "").trim();
     const oldText = String(args?.oldText || "");
     const newText = String(args?.newText || "");
+    if (!relPath || isGitInternalPath(relPath)) {
+      return { content: [{ type: "text", text: `Invalid path: ${relPath}` }], isError: true };
+    }
     const safeFile = resolveSafePath(sandboxDir, relPath);
     if (!safeFile || !fs.existsSync(safeFile)) {
       return { content: [{ type: "text", text: `File not found or invalid path: ${relPath}` }], isError: true };
+    }
+    const st = fs.lstatSync(safeFile);
+    if (!st.isFile()) {
+      return { content: [{ type: "text", text: `Path is not a regular file: ${relPath}` }], isError: true };
     }
     if (!oldText) {
       return { content: [{ type: "text", text: "oldText must be non-empty" }], isError: true };
@@ -270,6 +303,9 @@ async function handleToolCall(name: string, args: any): Promise<any> {
       return { content: [{ type: "text", text: `oldText must match uniquely in ${relPath}` }], isError: true };
     }
     const updated = current.slice(0, firstIdx) + newText + current.slice(firstIdx + oldText.length);
+    if (Buffer.byteLength(updated, "utf-8") > MAX_MCP_FILE_BYTES) {
+      return { content: [{ type: "text", text: `Resulting file exceeds ${MAX_MCP_FILE_BYTES} byte limit` }], isError: true };
+    }
     fs.writeFileSync(safeFile, updated, "utf-8");
     return { content: [{ type: "text", text: `Updated ${relPath}` }], isError: false };
   }

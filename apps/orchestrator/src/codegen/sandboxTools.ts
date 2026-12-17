@@ -2,10 +2,12 @@ import fs from "fs";
 import path from "path";
 import { execFile } from "child_process";
 import { promisify } from "util";
-import { isValidFilePath, resolveSafePath } from "./pathSafety";
+import { isGitInternalPath, isValidFilePath, resolveSafePathNoSymlink } from "./pathSafety";
 import type { ToolDefinition } from "./llmClient";
 
 const execFileAsync = promisify(execFile);
+const MAX_WRITE_FILE_BYTES = 512 * 1024; // 512 KB
+const MAX_READ_OUTPUT_CHARS = 32_000;
 
 export interface SecurityFinding {
   file: string;
@@ -133,7 +135,9 @@ export function listWorkspaceFiles(projectDir: string): Array<{ path: string; si
       const fullPath = path.join(dir, entry);
       const relPath = relBase ? `${relBase}/${entry}` : entry;
       try {
-        const stat = fs.statSync(fullPath);
+        // Use lstatSync to avoid following symlinks outside workspace
+        const stat = fs.lstatSync(fullPath);
+        if (stat.isSymbolicLink()) continue;
         if (stat.isDirectory()) {
           walk(fullPath, relPath);
         } else if (stat.isFile()) {
@@ -153,12 +157,16 @@ export function applySurgicalEdit(
   oldText: string,
   newText: string
 ): ToolExecutionResult {
-  if (!filePath || !isValidFilePath(filePath)) {
+  if (!filePath || !isValidFilePath(filePath) || isGitInternalPath(filePath)) {
     return { content: `Error: Invalid file path '${filePath}'.`, isError: true };
   }
-  const safePath = resolveSafePath(projectDir, filePath);
+  const safePath = resolveSafePathNoSymlink(projectDir, filePath);
   if (!safePath || !fs.existsSync(safePath)) {
-    return { content: `Error: File '${filePath}' does not exist.`, isError: true };
+    return { content: `Error: File '${filePath}' does not exist or is unsafe.`, isError: true };
+  }
+  const stat = fs.lstatSync(safePath);
+  if (!stat.isFile()) {
+    return { content: `Error: '${filePath}' is not a regular file.`, isError: true };
   }
   if (!oldText) {
     return { content: "Error: oldText must be a non-empty string.", isError: true };
@@ -181,6 +189,9 @@ export function applySurgicalEdit(
   }
 
   const updated = current.slice(0, firstIdx) + newText + current.slice(firstIdx + oldText.length);
+  if (Buffer.byteLength(updated, "utf-8") > MAX_WRITE_FILE_BYTES) {
+    return { content: `Error: Resulting file exceeds maximum allowed size (${MAX_WRITE_FILE_BYTES} bytes).`, isError: true };
+  }
   fs.writeFileSync(safePath, updated, "utf-8");
   return {
     content: `Successfully updated '${filePath}' (${current.length} -> ${updated.length} chars).`,
@@ -240,6 +251,25 @@ const STATIC_SECURITY_RULES: StaticSecurityRule[] = [
     severity: "medium",
     pattern: /(?:md5|sha1)\s*\([^)]*password/i,
     message: "Weak hash algorithm (MD5/SHA1) used with password data; use bcrypt/argon2/scrypt."
+  },
+  {
+    id: "INSECURE_DESERIALIZATION",
+    severity: "high",
+    pattern: /\b(?:pickle|marshal)\s*\.\s*loads?\s*\(|\byaml\.load\s*\((?![^)]*SafeLoader)/,
+    message: "Unsafe deserialization detected (pickle/marshal/yaml.load without SafeLoader)."
+  },
+  {
+    id: "GO_SHELL_COMMAND",
+    severity: "high",
+    pattern: /exec\.Command\s*\(\s*["'](?:\/bin\/)?(?:sh|bash|zsh)["']\s*,\s*["']-c["']/,
+    message: "Shell command execution via exec.Command('sh', '-c', ...) detected; pass arguments directly without a shell."
+  },
+  {
+    id: "HARDCODED_JWT_SECRET",
+    severity: "high",
+    pattern: /\b(?:JWT_SECRET|jwtSecret)\s*[:=]\s*["'][^"']{6,}["']/,
+    message: "Hardcoded JWT signing secret detected; load secrets from environment variables.",
+    ignoreTestFiles: true
   }
 ];
 
@@ -256,7 +286,7 @@ export function runStaticSecurityScan(projectDir: string): SecurityFinding[] {
     const ext = path.extname(f.path).toLowerCase();
     if (!codeExts.has(ext)) continue;
 
-    const fullPath = resolveSafePath(projectDir, f.path);
+    const fullPath = resolveSafePathNoSymlink(projectDir, f.path);
     if (!fullPath) continue;
 
     const isTestFile = f.path.toLowerCase().includes("test") || f.path.toLowerCase().includes("spec");
@@ -293,6 +323,12 @@ function getAllowlistedCommand(
   language: string,
   check: "build" | "lint" | "test"
 ): { bin: string; args: string[] } | null {
+  // Security: Executing arbitrary LLM-generated runtime tests directly on the orchestrator host
+  // is disabled by default; defer runtime tests to the isolated QA Runner container unless explicitly opted in.
+  if (check === "test" && process.env.ALLOW_LOCAL_CODE_EXECUTION !== "true") {
+    return null;
+  }
+
   const lang = language.toLowerCase();
   if (lang === "go" || fs.existsSync(path.join(projectDir, "go.mod"))) {
     if (check === "build") return { bin: "go", args: ["build", "./..."] };
@@ -307,12 +343,13 @@ function getAllowlistedCommand(
       return null;
     }
     if (check === "test") {
+      // Never execute arbitrary package.json "test" shell scripts on the orchestrator host
       const testFile = listWorkspaceFiles(projectDir).find(f => f.path.endsWith(".test.js") || f.path === "test.js");
       if (testFile) {
-        const safeTest = resolveSafePath(projectDir, testFile.path);
+        const safeTest = resolveSafePathNoSymlink(projectDir, testFile.path);
         if (safeTest) return { bin: "node", args: [safeTest] };
       }
-      return { bin: "npm", args: ["test"] };
+      return null;
     }
     return null;
   }
@@ -430,21 +467,28 @@ export async function executeSandboxTool(
 
   if (toolName === "read_file") {
     const filePath = String(input.path || "").trim();
-    if (!filePath || !isValidFilePath(filePath)) {
+    if (!filePath || !isValidFilePath(filePath) || isGitInternalPath(filePath)) {
       return { content: `Error: Invalid file path '${filePath}'.`, isError: true };
     }
-    const safePath = resolveSafePath(projectDir, filePath);
+    const safePath = resolveSafePathNoSymlink(projectDir, filePath);
     if (!safePath || !fs.existsSync(safePath)) {
       return { content: `Error: File '${filePath}' not found.`, isError: true };
+    }
+    const stat = fs.lstatSync(safePath);
+    if (!stat.isFile()) {
+      return { content: `Error: '${filePath}' is not a regular file.`, isError: true };
     }
     const content = fs.readFileSync(safePath, "utf-8");
     const lines = content.split(/\r?\n/);
     const start = Math.max(1, Number(input.startLine) || 1);
     const end = Math.min(lines.length, Number(input.endLine) || Math.min(lines.length, start + 249));
-    const slice = lines
+    let slice = lines
       .slice(start - 1, end)
       .map((line, idx) => `${start + idx}: ${line}`)
       .join("\n");
+    if (slice.length > MAX_READ_OUTPUT_CHARS) {
+      slice = slice.slice(0, MAX_READ_OUTPUT_CHARS) + "\n...[truncated; use narrower startLine/endLine]";
+    }
     return {
       content: `File: ${filePath} (lines ${start}-${end} of ${lines.length})\n${slice}`,
       isError: false
@@ -463,10 +507,13 @@ export async function executeSandboxTool(
   if (toolName === "write_file") {
     const filePath = String(input.path || "").trim();
     const content = typeof input.content === "string" ? input.content : "";
-    if (!filePath || !isValidFilePath(filePath)) {
+    if (!filePath || !isValidFilePath(filePath) || isGitInternalPath(filePath)) {
       return { content: `Error: Invalid file path '${filePath}'.`, isError: true };
     }
-    const safePath = resolveSafePath(projectDir, filePath);
+    if (Buffer.byteLength(content, "utf-8") > MAX_WRITE_FILE_BYTES) {
+      return { content: `Error: File content exceeds maximum allowed size (${MAX_WRITE_FILE_BYTES} bytes).`, isError: true };
+    }
+    const safePath = resolveSafePathNoSymlink(projectDir, filePath);
     if (!safePath) {
       return { content: `Error: Rejected unsafe path '${filePath}'.`, isError: true };
     }

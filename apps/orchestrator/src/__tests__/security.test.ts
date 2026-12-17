@@ -9,7 +9,8 @@ import {
   validateRedirectUri,
   extractGithubRepoPath,
   hashCacheKey,
-  isValidFilePath
+  isValidFilePath,
+  createRateLimiter
 } from "../index";
 
 describe("Orchestrator Security & Optimization Helpers", () => {
@@ -106,6 +107,18 @@ describe("Orchestrator Security & Optimization Helpers", () => {
       expect(isValidFilePath("\\windows\\system32\\config.ini")).toBe(false);
       expect(isValidFilePath("C:\\app\\main.go")).toBe(false);
       expect(isValidFilePath("src/index.ts\0.png")).toBe(false);
+    });
+  });
+
+  describe("createRateLimiter", () => {
+    it("allows requests within window, blocks excess, and resets after window elapses", () => {
+      const limiter = createRateLimiter(2, 1000);
+      expect(limiter.check("ip:1.2.3.4", 1000).allowed).toBe(true);
+      expect(limiter.check("ip:1.2.3.4", 1100).allowed).toBe(true);
+      const blocked = limiter.check("ip:1.2.3.4", 1200);
+      expect(blocked.allowed).toBe(false);
+      expect(blocked.retryAfterSec).toBeGreaterThanOrEqual(1);
+      expect(limiter.check("ip:1.2.3.4", 2100).allowed).toBe(true);
     });
   });
 });
