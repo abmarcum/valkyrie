@@ -14,6 +14,8 @@ import jwt from "jsonwebtoken";
 import {
   isValidProjectId,
   resolveSafePath,
+  resolveSafePathNoSymlink,
+  isGitInternalPath,
   extractJsonBlock,
   isValidFilePath
 } from "./codegen/pathSafety";
@@ -43,6 +45,7 @@ import { runToolUsingAgentLoop } from "./codegen/agentLoop";
 export {
   isValidProjectId,
   resolveSafePath,
+  resolveSafePathNoSymlink,
   extractJsonBlock,
   isValidFilePath,
   parseArchitectureContract,
@@ -464,6 +467,58 @@ export function requireRole(roles: string[]) {
   };
 }
 
+// Sliding-window in-memory rate limiter for auth and expensive LLM/pipeline routes
+export function createRateLimiter(maxRequests: number, windowMs: number) {
+  const hits = new Map<string, number[]>();
+  const MAX_TRACKED_KEYS = 5000;
+
+  const check = (key: string, now: number = Date.now()): { allowed: boolean; retryAfterSec: number } => {
+    const cutoff = now - windowMs;
+    const timestamps = (hits.get(key) || []).filter(t => t > cutoff);
+    if (timestamps.length >= maxRequests) {
+      const retryAfterMs = Math.max(1000, timestamps[0] + windowMs - now);
+      hits.set(key, timestamps);
+      return { allowed: false, retryAfterSec: Math.ceil(retryAfterMs / 1000) };
+    }
+    timestamps.push(now);
+    if (!hits.has(key) && hits.size >= MAX_TRACKED_KEYS) {
+      const oldestKey = hits.keys().next().value;
+      if (oldestKey !== undefined) hits.delete(oldestKey);
+    }
+    hits.set(key, timestamps);
+    return { allowed: true, retryAfterSec: 0 };
+  };
+
+  return {
+    check,
+    preHandler: async (req: FastifyRequest, reply: FastifyReply) => {
+      if (process.env.NODE_ENV === "test") return;
+      const userId = (req as any).user?.id;
+      const key = userId ? `user:${userId}` : `ip:${req.ip || "unknown"}`;
+      const res = check(key);
+      if (!res.allowed) {
+        reply.header("Retry-After", String(res.retryAfterSec));
+        reply.status(429).send({ error: "Too many requests. Please slow down and try again shortly." });
+      }
+    }
+  };
+}
+
+const authRateLimiter = createRateLimiter(30, 60_000);
+const pipelineRateLimiter = createRateLimiter(20, 60_000);
+
+// Per-project execution lock to prevent duplicate concurrent pipelines corrupting workspace/git/DB
+const activeProjectExecutions = new Set<string>();
+
+// Promise-chained serializer to guarantee ordered DB persistence across concurrent wave tasks
+function createSerializedQueue() {
+  let chain: Promise<void> = Promise.resolve();
+  return (task: () => Promise<void>): Promise<void> => {
+    chain = chain.then(task, task);
+    return chain;
+  };
+}
+
 // In-memory active SSE streams mapping
 const sseClients = new Map<string, ServerResponse[]>();
 
@@ -489,7 +544,7 @@ function notifyClients(projectId: string, payload: any) {
 }
 
 // Public OAuth 2.0 Auth Endpoint
-app.get("/oauth/authorize", async (req: FastifyRequest, reply: FastifyReply) => {
+app.get("/oauth/authorize", { preHandler: [authRateLimiter.preHandler] }, async (req: FastifyRequest, reply: FastifyReply) => {
   const { redirect_uri, username, state } = req.query as any || {};
   if (!username || typeof username !== "string" || !/^[a-zA-Z0-9_.-]{1,64}$/.test(username.trim())) {
     return reply.status(400).send({ error: "Valid username query parameter is required (1-64 alphanumeric, '.', '_', '-' characters)" });
@@ -522,7 +577,7 @@ app.get("/oauth/authorize", async (req: FastifyRequest, reply: FastifyReply) => 
 });
 
 // Public OAuth 2.0 Token Exchange Endpoint
-app.post("/oauth/token", async (req: FastifyRequest, reply: FastifyReply) => {
+app.post("/oauth/token", { preHandler: [authRateLimiter.preHandler] }, async (req: FastifyRequest, reply: FastifyReply) => {
   const { code } = req.body as any || {};
   if (!code || typeof code !== "string") {
     return reply.status(400).send({ error: "Authorization code is required" });
@@ -629,7 +684,7 @@ app.post("/api/admin/settings", { preHandler: [authMiddleware, requireRole(["adm
 });
 
 // Proxy LLM requests for local/containerized runners to use the active model & provider settings
-app.post("/api/projects/:id/llm", async (req: FastifyRequest, reply: FastifyReply) => {
+app.post("/api/projects/:id/llm", { preHandler: [pipelineRateLimiter.preHandler] }, async (req: FastifyRequest, reply: FastifyReply) => {
   const auth = authenticateDaemonOrUser(req);
   if (!auth.authorized) {
     return reply.status(401).send({ error: "Unauthorized: Missing authentication credentials for LLM proxy" });
@@ -795,7 +850,7 @@ app.get("/api/admin/users", { preHandler: [authMiddleware, requireRole(["admin"]
 });
 
 // REST: Initialize and trigger agent swarm
-app.post("/api/projects/run", { preHandler: [authMiddleware, requireRole(["admin", "user", "developer"])] }, async (req: FastifyRequest, reply: FastifyReply) => {
+app.post("/api/projects/run", { preHandler: [authMiddleware, requireRole(["admin", "user", "developer"]), pipelineRateLimiter.preHandler] }, async (req: FastifyRequest, reply: FastifyReply) => {
   const { projectId, projectName, language, cloud, dbPlatform, description, vcsRepo, vcsAuthType, githubInstallationId, tenantId, projectScope } = req.body as any || {};
   const userSession = (req as any).user;
 
@@ -1315,13 +1370,20 @@ async function runAgentPipeline(
   useCache: boolean = true,
   dbPlatform: string = "none"
 ) {
-  // If Use Cache is FALSE, clean generated folder for a fresh rebuild from scratch
-  const projectDirPath = path.join(__dirname, `../../../generated/${projectId}`);
-  if (!useCache && fs.existsSync(projectDirPath)) {
-    console.log(`[ValkyrieSwarm] Use Cache is false. Cleaning generated directory for fresh rebuild of project ${projectId}...`);
-    try { fs.rmSync(projectDirPath, { recursive: true, force: true }); } catch (e) { }
+  if (activeProjectExecutions.has(projectId)) {
+    console.warn(`[ValkyrieSwarm] Pipeline already active for project ${projectId}; skipping duplicate trigger.`);
+    return;
   }
-  fs.mkdirSync(projectDirPath, { recursive: true });
+  activeProjectExecutions.add(projectId);
+
+  try {
+    // If Use Cache is FALSE, clean generated folder for a fresh rebuild from scratch
+    const projectDirPath = path.join(__dirname, `../../../generated/${projectId}`);
+    if (!useCache && fs.existsSync(projectDirPath)) {
+      console.log(`[ValkyrieSwarm] Use Cache is false. Cleaning generated directory for fresh rebuild of project ${projectId}...`);
+      try { fs.rmSync(projectDirPath, { recursive: true, force: true }); } catch (e) { }
+    }
+    fs.mkdirSync(projectDirPath, { recursive: true });
 
   const steps = [
     { role: "Product Manager", status: "PM_PRD", desc: "Formulating system PRD & user stories." },
@@ -1334,6 +1396,7 @@ async function runAgentPipeline(
     { role: "QA Engineer (Runner)", status: "QA_LOOP", desc: "Awaiting local runner testing suite." }
   ];
 
+  const enqueuePlanDbWrite = createSerializedQueue();
   const logs: any[] = [];
   const addLog = async (agent: string, message: string, type: "info" | "success" | "warning" | "error" = "info") => {
     logs.push({
@@ -1346,14 +1409,7 @@ async function runAgentPipeline(
     // Debug logging to the Node console
     console.log(`[ValkyrieSwarm] [${agent}] [${type.toUpperCase()}] ${message}`);
 
-    // Update DB
-    await prisma.agentRun.updateMany({
-      where: { projectId },
-      data: {
-        logs: JSON.stringify(logs)
-      }
-    });
-
+    const snapshot = JSON.stringify(logs);
     // Notify active SSE connections
     notifyClients(projectId, {
       projectId,
@@ -1366,6 +1422,16 @@ async function runAgentPipeline(
         message: s.desc
       })),
       logs
+    });
+
+    // Serialized DB update (prevents parallel Data Architect + UI/UX Designer log races)
+    await enqueuePlanDbWrite(async () => {
+      await prisma.agentRun.updateMany({
+        where: { projectId },
+        data: {
+          logs: snapshot
+        }
+      });
     });
   };
 
@@ -1453,16 +1519,19 @@ async function runAgentPipeline(
           await addLog("Product Manager", `[Cache Active] Loaded existing PRD specification from docs/prd.md (${prd.length} chars).`, "info");
           completedStatuses.add("PM_PRD");
         } else {
+          const pmSpec = getPersonaSpec("Product Manager");
           const pmPrompt = `Create a Product Requirements Document (PRD) for: ${description}. Language: ${language}, Cloud: ${cloud}. ${scopeInstruction}`;
           const response = await callGeminiWithRetry(
             apiKey,
             targetModel,
-            getPersonaSystemPrompt("Product Manager"),
+            pmSpec.systemPrompt,
             pmPrompt,
             addLog,
             "Product Manager",
             projectId,
-            useCache
+            useCache,
+            3000,
+            { temperature: pmSpec.temperature }
           );
 
           if (response.content && response.content[0] && "text" in response.content[0]) {
@@ -1497,16 +1566,19 @@ async function runAgentPipeline(
           completedStatuses.add("ARCHITECTING");
         } else {
           await addLog("Software Architect", `Generating structure tree and module boundaries (${projectScope.toUpperCase()} scope)...`, "info");
+          const archSpec = getPersonaSpec("Software Architect");
           const archPrompt = `Given this PRD: ${prd}, design the system directory structure and list file paths. NON-NEGOTIABLE ARCHITECTURAL CONSTRAINT: You MUST adhere to ${scopeInstruction}. Consolidate logic into no more than the target file limit. Do NOT over-engineer or create additional micro-packages beyond this limit. COMPLETENESS MANDATE: Focus on architectural design, interface definitions, directory structures, and module responsibilities. Do NOT embed full multi-page source code implementations inside architecture.md — reserve full file code implementations for the Developer Agent. Ensure docs/architecture.md is 100% complete and untruncated.`;
           const archResponse = await callGeminiWithRetry(
             apiKey,
             targetModel,
-            getPersonaSystemPrompt("Software Architect"),
+            archSpec.systemPrompt,
             archPrompt,
             addLog,
             "Software Architect",
             projectId,
-            useCache
+            useCache,
+            3000,
+            { temperature: archSpec.temperature }
           );
 
           if (archResponse.content && archResponse.content[0] && "text" in archResponse.content[0]) {
@@ -1563,16 +1635,19 @@ async function runAgentPipeline(
               await addLog("Data Architect", "Database Platform set to None (Stateless / In-Memory). Skipping Data Architect schema generation.", "info");
               resText = "[NO_DATABASE_REQUIRED] Database Platform set to None. No database schemas required for this project.";
             } else {
+              const dataSpec = getPersonaSpec("Data Architect");
               const dataPrompt = `Based on this PRD: ${cleanPrd} and System Architecture: ${cleanArch}, assess if a persistent database is required. If NOT needed, output '[NO_DATABASE_REQUIRED]'. Otherwise, design the database schemas, tables, indexes, and write migration scripts. Output clean database definition scripts, structured with path headers pointing to the data/ directory (e.g. ## data/schema.sql or ## data/migrations/V001__init.sql).`;
               const dataResponse = await callGeminiWithRetry(
                 apiKey,
                 targetModel,
-                getPersonaSystemPrompt("Data Architect"),
+                dataSpec.systemPrompt,
                 dataPrompt,
                 addLog,
                 "Data Architect",
                 projectId,
-                useCache
+                useCache,
+                3000,
+                { temperature: dataSpec.temperature }
               );
 
               if (dataResponse.content && dataResponse.content[0] && "text" in dataResponse.content[0]) {
@@ -1621,16 +1696,19 @@ async function runAgentPipeline(
             return resText;
           })(),
           (async () => {
+            const uiSpec = getPersonaSpec("UI/UX Designer");
             const uiPrompt = `Based on this PRD: ${cleanPrd} and System Architecture: ${cleanArch}, assess if a graphical UI is required. If NOT needed, output '[NO_UI_REQUIRED]'. Otherwise, design the UI page layouts, component hierarchy, and CSS styling tokens.`;
             const uiResponse = await callGeminiWithRetry(
               apiKey,
               targetModel,
-              getPersonaSystemPrompt("UI/UX Designer"),
+              uiSpec.systemPrompt,
               uiPrompt,
               addLog,
               "UI/UX Designer",
               projectId,
-              useCache
+              useCache,
+              3000,
+              { temperature: uiSpec.temperature }
             );
 
             let resText = "";
@@ -1738,20 +1816,35 @@ async function runAgentPipeline(
       notifyClients(projectId, { projectId, status: "FAILED" });
     }
   }
+  } finally {
+    activeProjectExecutions.delete(projectId);
+  }
 }
 
 // Asynchronous helper function to resume Developer Agent code implementation after user approval
 async function runDeveloperSynthesis(projectId: string, useCache: boolean = true) {
+  if (activeProjectExecutions.has(projectId)) {
+    console.warn(`[ValkyrieSwarm] Synthesis already active for project ${projectId}; skipping duplicate trigger.`);
+    return;
+  }
+  activeProjectExecutions.add(projectId);
+
   let updatedLogs: any[] = [];
   let currentPhaseStatus = "GENERATING";
+  const enqueueDbWrite = createSerializedQueue();
+
   const addLog = async (agent: string, message: string, type: "info" | "success" | "warning" | "error" = "info") => {
     const entry = { timestamp: new Date().toLocaleTimeString(), agent, message, type };
     updatedLogs.push(entry);
-    await prisma.agentRun.updateMany({
-      where: { projectId },
-      data: { logs: JSON.stringify(updatedLogs), status: currentPhaseStatus }
+    const snapshot = JSON.stringify(updatedLogs);
+    const statusSnapshot = currentPhaseStatus;
+    notifyClients(projectId, { projectId, status: statusSnapshot, logs: updatedLogs });
+    await enqueueDbWrite(async () => {
+      await prisma.agentRun.updateMany({
+        where: { projectId },
+        data: { logs: snapshot, status: statusSnapshot }
+      });
     });
-    notifyClients(projectId, { projectId, status: currentPhaseStatus, logs: updatedLogs });
   };
 
   try {
@@ -1802,19 +1895,25 @@ async function runDeveloperSynthesis(projectId: string, useCache: boolean = true
 
     let accumPromptTokens = 0;
     let accumCompletionTokens = 0;
+    try {
+      const existingCost = JSON.parse((run.costInfo as string) || "{}");
+      accumPromptTokens = Number(existingCost.promptTokens) || 0;
+      accumCompletionTokens = Number(existingCost.completionTokens) || 0;
+    } catch { }
     const updateCost = async (pTokens?: number, cTokens?: number) => {
       if (pTokens) accumPromptTokens += pTokens;
       if (cTokens) accumCompletionTokens += cTokens;
       const costUSD = calculateLlmCost(accumPromptTokens, accumCompletionTokens).totalCost;
-      await prisma.agentRun.updateMany({
-        where: { projectId },
-        data: {
-          costInfo: JSON.stringify({
-            promptTokens: accumPromptTokens,
-            completionTokens: accumCompletionTokens,
-            costUSD
-          })
-        }
+      const costPayload = JSON.stringify({
+        promptTokens: accumPromptTokens,
+        completionTokens: accumCompletionTokens,
+        costUSD
+      });
+      await enqueueDbWrite(async () => {
+        await prisma.agentRun.updateMany({
+          where: { projectId },
+          data: { costInfo: costPayload }
+        });
       });
     };
 
@@ -2237,6 +2336,8 @@ MANDATORY DOCUMENTATION REQUIREMENTS FOR README.md:
       data: { status: "FAILED" }
     });
     notifyClients(projectId, { projectId, status: "FAILED" });
+  } finally {
+    activeProjectExecutions.delete(projectId);
   }
 }
 
@@ -2742,10 +2843,11 @@ app.get("/api/projects/:id/run", { preHandler: [authMiddleware] }, async (req: F
             if (item === "node_modules" || item === ".git" || item === ".next") continue;
             const fullPath = path.join(dir, item);
             const relPath = base ? `${base}/${item}` : item;
-            const stat = fs.statSync(fullPath);
+            const stat = fs.lstatSync(fullPath);
+            if (stat.isSymbolicLink()) continue;
             if (stat.isDirectory()) {
               res = res.concat(getFilesListRecursive(fullPath, relPath));
-            } else {
+            } else if (stat.isFile()) {
               res.push({ path: relPath, size: stat.size });
             }
           }
@@ -2796,10 +2898,14 @@ app.get("/api/projects/:id/file", { preHandler: [authMiddleware] }, async (req: 
       return reply.status(404).send({ error: "Project not found." });
     }
 
-    const basePath = path.resolve(__dirname, "../../../generated", projectId);
-    const targetPath = resolveSafePath(basePath, filePath);
+    if (isGitInternalPath(filePath)) {
+      return reply.status(403).send({ error: "Access denied." });
+    }
 
-    // Prevent path traversal attacks (including sibling prefix bypasses)
+    const basePath = path.resolve(__dirname, "../../../generated", projectId);
+    const targetPath = resolveSafePathNoSymlink(basePath, filePath);
+
+    // Prevent path traversal & symlink escape attacks
     if (!targetPath) {
       return reply.status(403).send({ error: "Access denied." });
     }
@@ -2808,7 +2914,7 @@ app.get("/api/projects/:id/file", { preHandler: [authMiddleware] }, async (req: 
       return reply.status(404).send({ error: "File not found." });
     }
 
-    const stat = fs.statSync(targetPath);
+    const stat = fs.lstatSync(targetPath);
     if (!stat.isFile()) {
       return reply.status(400).send({ error: "Path is not a file." });
     }
@@ -2931,13 +3037,16 @@ app.delete("/api/projects/:id", { preHandler: [authMiddleware, requireRole(["adm
 });
 
 // REST: Restart active agent pipeline swarm
-app.post("/api/projects/:id/restart", { preHandler: [authMiddleware, requireRole(["admin", "user", "developer"])] }, async (req: FastifyRequest, reply: FastifyReply) => {
+app.post("/api/projects/:id/restart", { preHandler: [authMiddleware, requireRole(["admin", "user", "developer"]), pipelineRateLimiter.preHandler] }, async (req: FastifyRequest, reply: FastifyReply) => {
   const projectId = (req.params as any).id;
   const user = (req as any).user;
   const useCache = (req.body as any)?.useCache !== false;
 
   if (!isValidProjectId(projectId)) {
     return reply.status(400).send({ error: "Invalid project ID format." });
+  }
+  if (activeProjectExecutions.has(projectId)) {
+    return reply.status(409).send({ error: "A pipeline execution is already in progress for this project. Cancel it first before restarting." });
   }
 
   try {
@@ -3015,13 +3124,16 @@ app.post("/api/projects/:id/cancel", { preHandler: [authMiddleware, requireRole(
 });
 
 // REST: Approve planning specifications and trigger Developer Agent code synthesis
-app.post("/api/projects/:id/approve", { preHandler: [authMiddleware, requireRole(["admin", "user", "developer"])] }, async (req: FastifyRequest, reply: FastifyReply) => {
+app.post("/api/projects/:id/approve", { preHandler: [authMiddleware, requireRole(["admin", "user", "developer"]), pipelineRateLimiter.preHandler] }, async (req: FastifyRequest, reply: FastifyReply) => {
   const projectId = (req.params as any).id;
   const user = (req as any).user;
   const useCache = (req.body as any)?.useCache !== false;
 
   if (!isValidProjectId(projectId)) {
     return reply.status(400).send({ error: "Invalid project ID format." });
+  }
+  if (activeProjectExecutions.has(projectId)) {
+    return reply.status(409).send({ error: "Code synthesis is already running for this project." });
   }
 
   try {
@@ -3049,20 +3161,20 @@ app.post("/api/projects/:id/approve", { preHandler: [authMiddleware, requireRole
   }
 });
 
-// Helper to recursively list all files in a directory for QA runner downloads
+// Helper to recursively list all files in a directory for QA runner downloads (skips symlinks, .git, node_modules)
 function getFilesRecursively(dir: string, baseDir: string = dir): Array<{ name: string; content: string }> {
   let results: Array<{ name: string; content: string }> = [];
   if (!fs.existsSync(dir)) return results;
   const list = fs.readdirSync(dir);
   for (const file of list) {
+    if (file === ".git" || file === "node_modules" || file === ".next") continue;
     const filePath = path.join(dir, file);
-    const stat = fs.statSync(filePath);
-    if (stat && stat.isDirectory()) {
+    const stat = fs.lstatSync(filePath);
+    if (stat.isSymbolicLink()) continue;
+    if (stat.isDirectory()) {
       results = results.concat(getFilesRecursively(filePath, baseDir));
-    } else {
+    } else if (stat.isFile()) {
       const relativePath = path.relative(baseDir, filePath);
-      // Skip git folders
-      if (relativePath.startsWith(".git")) continue;
       results.push({
         name: relativePath,
         content: fs.readFileSync(filePath, "utf-8")
@@ -3164,8 +3276,14 @@ app.get("/api/projects/:id/status", async (req: FastifyRequest, reply: FastifyRe
 // Phase 3: Tool-using surgical Developer Agent self-correcting fix execution
 async function runDeveloperFix(projectId: string, errors: string[], logs: string[]) {
   if (!isValidProjectId(projectId)) return;
-  const dirPath = resolveSafePath(path.resolve(__dirname, "../../../generated"), projectId);
+  if (activeProjectExecutions.has(projectId)) {
+    console.warn(`[ValkyrieFix] Execution already active for project ${projectId}; skipping overlapping QA fix.`);
+    return;
+  }
+  const dirPath = resolveSafePathNoSymlink(path.resolve(__dirname, "../../../generated"), projectId);
   if (!dirPath || !fs.existsSync(dirPath)) return;
+
+  activeProjectExecutions.add(projectId);
 
   try {
     // Track attempt history for diff memory
@@ -3186,24 +3304,51 @@ async function runDeveloperFix(projectId: string, errors: string[], logs: string
     const provider = settings.selectedProvider || "google";
     const targetModel = settings.selectedModel || "gemini-3.5-flash";
 
+    let fixLogs: any[] = [];
+    try { fixLogs = JSON.parse((run?.logs as string) || "[]"); } catch { }
+    let accumPromptTokens = 0;
+    let accumCompletionTokens = 0;
+    try {
+      const existingCost = JSON.parse((run?.costInfo as string) || "{}");
+      accumPromptTokens = Number(existingCost.promptTokens) || 0;
+      accumCompletionTokens = Number(existingCost.completionTokens) || 0;
+    } catch { }
+
+    const enqueueFixDbWrite = createSerializedQueue();
+
     const addFixLog = async (agent: string, message: string, type: "info" | "success" | "warning" | "error" = "info") => {
       console.log(`[ValkyrieFix] [${agent}] [${type.toUpperCase()}] ${message}`);
-      const latestRun = await prisma.agentRun.findUnique({ where: { id: projectId } });
-      if (latestRun) {
-        let logsArr: any[] = [];
-        try { logsArr = JSON.parse((latestRun.logs as string) || "[]"); } catch { }
-        logsArr.push({
-          timestamp: new Date().toLocaleTimeString(),
-          agent,
-          message,
-          type
-        });
+      fixLogs.push({
+        timestamp: new Date().toLocaleTimeString(),
+        agent,
+        message,
+        type
+      });
+      const snapshot = JSON.stringify(fixLogs);
+      notifyClients(projectId, { projectId, logs: fixLogs });
+      await enqueueFixDbWrite(async () => {
         await prisma.agentRun.updateMany({
           where: { projectId },
-          data: { logs: JSON.stringify(logsArr) }
+          data: { logs: snapshot }
         });
-        notifyClients(projectId, { projectId, logs: logsArr });
-      }
+      });
+    };
+
+    const updateFixCost = async (pTokens: number, cTokens: number) => {
+      if (pTokens) accumPromptTokens += pTokens;
+      if (cTokens) accumCompletionTokens += cTokens;
+      const costUSD = calculateLlmCost(accumPromptTokens, accumCompletionTokens).totalCost;
+      const costPayload = JSON.stringify({
+        promptTokens: accumPromptTokens,
+        completionTokens: accumCompletionTokens,
+        costUSD
+      });
+      await enqueueFixDbWrite(async () => {
+        await prisma.agentRun.updateMany({
+          where: { projectId },
+          data: { costInfo: costPayload }
+        });
+      });
     };
 
     const historySection = history.length > 1
@@ -3249,6 +3394,7 @@ INSTRUCTIONS:
       isCancelled: () => cancelledRuns.has(projectId),
       validateOllamaUrl,
       addLog: addFixLog,
+      onTokenUsage: updateFixCost,
       onTrace: traceLlmCall,
       fallbackTextCall: async (sysPrompt, usrPrompt) => {
         const res = await callGeminiWithRetry(apiKey, targetModel, sysPrompt, usrPrompt, addFixLog, "Developer Agent", projectId, false, 3000, { responseFormat: "json", temperature: 0.15 });
@@ -3321,6 +3467,8 @@ INSTRUCTIONS:
 
   } catch (err: any) {
     console.error("[ValkyrieFix] Error during developer fix execution:", err);
+  } finally {
+    activeProjectExecutions.delete(projectId);
   }
 }
 
