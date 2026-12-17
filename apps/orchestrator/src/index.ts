@@ -261,22 +261,20 @@ export function normalizeModelName(provider: string, model: string): string {
   return model;
 }
 
+let cachedSettings: { mtimeMs: number; settings: SystemSettings } | null = null;
+
 function loadSettings(): SystemSettings {
   const defaultOllamaHost = process.env.OLLAMA_IP || process.env.OLLAMA_HOST || "http://localhost:11434";
-  let settings: SystemSettings = {
-    selectedModel: "claude-sonnet-5",
-    selectedProvider: "anthropic",
-    googleApiKey: process.env.GEMINI_API_KEY || "",
-    anthropicApiKey: process.env.ANTHROPIC_API_KEY || "",
-    openaiApiKey: process.env.OPENAI_API_KEY || "",
-    ollamaIp: defaultOllamaHost
-  };
 
   try {
     if (fs.existsSync(SETTINGS_FILE)) {
+      const mtimeMs = fs.statSync(SETTINGS_FILE).mtimeMs;
+      if (cachedSettings && cachedSettings.mtimeMs === mtimeMs) {
+        return { ...cachedSettings.settings };
+      }
       const data = fs.readFileSync(SETTINGS_FILE, "utf-8");
       const parsed = JSON.parse(data);
-      settings = {
+      const settings: SystemSettings = {
         selectedModel: parsed.selectedModel || "claude-sonnet-5",
         selectedProvider: parsed.selectedProvider || "anthropic",
         googleApiKey: process.env.GEMINI_API_KEY || parsed.googleApiKey || "",
@@ -284,28 +282,30 @@ function loadSettings(): SystemSettings {
         openaiApiKey: process.env.OPENAI_API_KEY || parsed.openaiApiKey || "",
         ollamaIp: parsed.ollamaIp || defaultOllamaHost
       };
+      settings.selectedModel = normalizeModelName(settings.selectedProvider, settings.selectedModel);
+      cachedSettings = { mtimeMs, settings };
+      return { ...settings };
     }
   } catch (e) {
     console.error("Failed to load settings:", e);
   }
 
-  // Automatically align model name if provider was switched without updating model string
-  if (settings.selectedProvider === "anthropic") {
-    settings.selectedModel = normalizeModelName("anthropic", settings.selectedModel);
-  } else if (settings.selectedProvider === "google") {
-    settings.selectedModel = normalizeModelName("google", settings.selectedModel);
-  } else if (settings.selectedProvider === "openai") {
-    settings.selectedModel = normalizeModelName("openai", settings.selectedModel);
-  } else if (settings.selectedProvider === "ollama") {
-    settings.selectedModel = normalizeModelName("ollama", settings.selectedModel);
-  }
-
-  return settings;
+  const fallbackSettings: SystemSettings = {
+    selectedModel: "claude-sonnet-5",
+    selectedProvider: "anthropic",
+    googleApiKey: process.env.GEMINI_API_KEY || "",
+    anthropicApiKey: process.env.ANTHROPIC_API_KEY || "",
+    openaiApiKey: process.env.OPENAI_API_KEY || "",
+    ollamaIp: defaultOllamaHost
+  };
+  fallbackSettings.selectedModel = normalizeModelName(fallbackSettings.selectedProvider, fallbackSettings.selectedModel);
+  return fallbackSettings;
 }
 
 function saveSettings(settings: SystemSettings) {
   try {
     fs.writeFileSync(SETTINGS_FILE, JSON.stringify(settings, null, 2), { encoding: "utf-8", mode: 0o600 });
+    cachedSettings = null;
   } catch (e) {
     console.error("Failed to save settings:", e);
   }
@@ -323,11 +323,20 @@ interface PersonaSpec {
   temperature?: number;
 }
 
+let cachedPersonas: { mtimeMs: number; data: any } | null = null;
+
 export function getPersonaSystemPrompt(agentIdOrName: string): string {
   try {
     const agentsPath = path.join(__dirname, "../../../personas/agents.json");
     if (fs.existsSync(agentsPath)) {
-      const data = JSON.parse(fs.readFileSync(agentsPath, "utf-8"));
+      const mtimeMs = fs.statSync(agentsPath).mtimeMs;
+      let data: any;
+      if (cachedPersonas && cachedPersonas.mtimeMs === mtimeMs) {
+        data = cachedPersonas.data;
+      } else {
+        data = JSON.parse(fs.readFileSync(agentsPath, "utf-8"));
+        cachedPersonas = { mtimeMs, data };
+      }
       const persona = data.personas?.find((p: PersonaSpec) =>
         p.id === agentIdOrName || p.name.toLowerCase() === agentIdOrName.toLowerCase()
       ) || data.agents?.find((a: any) =>
@@ -685,7 +694,16 @@ app.get("/api/admin/companies/:id/projects", { preHandler: [authMiddleware, requ
   try {
     const projects = await prisma.project.findMany({
       where: { tenantId: companyId },
-      include: { agentRuns: true },
+      include: {
+        agentRuns: {
+          select: {
+            id: true,
+            status: true,
+            createdAt: true,
+            updatedAt: true
+          }
+        }
+      },
       orderBy: { createdAt: "desc" }
     });
     return reply.send(projects);
@@ -809,8 +827,38 @@ app.post("/api/projects/run", { preHandler: [authMiddleware, requireRole(["admin
 // Global in-memory registry of cancelled project executions
 const cancelledRuns = new Set<string>();
 
-// Global in-memory Key-Value store for agent prompt caching
+// Bounded LRU in-memory cache for agent prompt responses (prevents unbounded RAM growth)
+const MAX_RESPONSE_CACHE_ENTRIES = 200;
 const agentResponseCache = new Map<string, any>();
+
+function getLruCache(key: string): any {
+  if (!agentResponseCache.has(key)) return undefined;
+  const val = agentResponseCache.get(key);
+  agentResponseCache.delete(key);
+  agentResponseCache.set(key, val);
+  return val;
+}
+
+function setLruCache(key: string, val: any) {
+  if (agentResponseCache.has(key)) {
+    agentResponseCache.delete(key);
+  } else if (agentResponseCache.size >= MAX_RESPONSE_CACHE_ENTRIES) {
+    const oldestKey = agentResponseCache.keys().next().value;
+    if (oldestKey !== undefined) {
+      agentResponseCache.delete(oldestKey);
+    }
+  }
+  agentResponseCache.set(key, val);
+}
+
+export function hashCacheKey(provider: string, model: string, systemPrompt: string, userPrompt: string): string {
+  return crypto
+    .createHash("sha256")
+    .update(`${provider}\0${model}\0${systemPrompt}\0${userPrompt}`)
+    .digest("hex");
+}
+
+const LLM_FETCH_TIMEOUT_MS = 180_000;
 
 // Global in-memory tracking for QA fix attempts per project to prevent oscillation
 const qaFixAttemptHistory = new Map<string, Array<{ attempt: number; errors: string[]; logs: string[] }>>();
@@ -878,17 +926,17 @@ async function callGeminiWithRetry(
   const provider = settings.selectedProvider || "google";
   let activeModel = normalizeModelName(provider, model);
 
-  const cacheKey = `${provider}:${activeModel}:${systemPrompt}:${userPrompt}`;
+  const cacheKey = hashCacheKey(provider, activeModel, systemPrompt, userPrompt);
   if (useCache) {
-    let cachedResponse = agentResponseCache.get(cacheKey);
+    let cachedResponse = getLruCache(cacheKey);
     if (!cachedResponse) {
       try {
-        const dbCache = await prisma.codeAnalysisCache.findFirst({
+        const dbCache = await prisma.codeAnalysisCache.findUnique({
           where: { fileHash: cacheKey }
         });
         if (dbCache && dbCache.analysisResult) {
           cachedResponse = JSON.parse(dbCache.analysisResult);
-          agentResponseCache.set(cacheKey, cachedResponse);
+          setLruCache(cacheKey, cachedResponse);
         }
       } catch (e) { }
     }
@@ -933,6 +981,7 @@ async function callGeminiWithRetry(
             "Content-Type": "application/json",
             "x-goog-api-key": googleKey
           },
+          signal: AbortSignal.timeout(LLM_FETCH_TIMEOUT_MS),
           body: JSON.stringify({
             contents: [{ role: "user", parts: [{ text: userPrompt }] }],
             systemInstruction: { parts: [{ text: activeSystemPrompt }] },
@@ -978,6 +1027,7 @@ async function callGeminiWithRetry(
             "x-api-key": anthropicKey,
             "anthropic-version": "2023-06-01"
           },
+          signal: AbortSignal.timeout(LLM_FETCH_TIMEOUT_MS),
           body: JSON.stringify(bodyObj)
         });
 
@@ -1041,6 +1091,7 @@ async function callGeminiWithRetry(
             "Content-Type": "application/json",
             "Authorization": `Bearer ${openaiKey}`
           },
+          signal: AbortSignal.timeout(LLM_FETCH_TIMEOUT_MS),
           body: JSON.stringify(bodyObj)
         });
 
@@ -1063,6 +1114,7 @@ async function callGeminiWithRetry(
         const response = await fetch(url, {
           method: "POST",
           headers: { "Content-Type": "application/json" },
+          signal: AbortSignal.timeout(LLM_FETCH_TIMEOUT_MS),
           body: JSON.stringify({
             model: activeModel,
             messages: [
@@ -1096,7 +1148,7 @@ async function callGeminiWithRetry(
         }
       };
 
-      agentResponseCache.set(cacheKey, mapped);
+      setLruCache(cacheKey, mapped);
       try {
         await prisma.codeAnalysisCache.upsert({
           where: { fileHash: cacheKey },
@@ -1909,18 +1961,15 @@ Do NOT leave the response empty. Output clean code structured with path header:
           console.warn(`[ValkyrieParser] Rejected unsafe module path '${fileObj.path}'`);
           continue;
         }
-        if (fs.existsSync(moduleFilePath) && fs.statSync(moduleFilePath).isDirectory()) {
-          console.warn(`[ValkyrieParser] Target module path '${moduleFilePath}' is a directory from a previous run. Removing directory to write file...`);
-          try { fs.rmSync(moduleFilePath, { recursive: true, force: true }); } catch (e) { }
-        }
-        fs.mkdirSync(path.dirname(moduleFilePath), { recursive: true });
-        fs.writeFileSync(moduleFilePath, cleanModuleCode + "\n");
-        codeText += `\n\n## ${fileObj.path}\n${cleanModuleCode}`;
+        const moduleBlock = `## ${fileObj.path}\n${cleanModuleCode}`;
+        writeProjectFiles(projectId, language, moduleBlock, false);
+        codeText += `\n\n${moduleBlock}`;
       }
       writeDocFile(projectId, "manifest.json", JSON.stringify({ files: targetFileList }, null, 2));
+    } else {
+      writeProjectFiles(projectId, language, codeText || "// Generated code", false);
     }
 
-    writeProjectFiles(projectId, language, codeText || "// Generated code", false);
     await addLog("Developer Agent", "Code synthesized with security practices embedded. Files saved to disk.", "success");
 
     await addLog("Developer Agent", "Code synthesis complete. Committing and pushing codebase to GitHub...", "info");
@@ -2113,6 +2162,9 @@ async function validateAndReviseResponse(
   const maxIterations = 3;
 
   for (let iteration = 1; iteration <= maxIterations; iteration++) {
+    if (cancelledRuns.has(projectId)) {
+      throw new Error("SWARM_CANCELLED");
+    }
     await addLog(reviewerName, `Validating ${agentName}'s output against the specifications (Attempt ${iteration}/${maxIterations})...`, "info");
 
     const validationPrompt = `You are the ${reviewerName} in a multi-agent application swarm.
@@ -2159,6 +2211,9 @@ If there are any suggestions, errors, or missing items, list them clearly. If th
     }
 
     // Refinement loop
+    if (cancelledRuns.has(projectId)) {
+      throw new Error("SWARM_CANCELLED");
+    }
     await addLog(reviewerName, `${agentName}'s specifications require corrections. Requesting revision (Attempt ${iteration}/${maxIterations})...`, "warning");
     await addLog(agentName, `Applying ${reviewerName} audit corrections...`, "info");
 
@@ -2671,7 +2726,14 @@ app.get("/api/projects", { preHandler: [authMiddleware] }, async (req: FastifyRe
     const projects = await prisma.project.findMany({
       where: whereClause,
       include: {
-        agentRuns: true
+        agentRuns: {
+          select: {
+            id: true,
+            status: true,
+            createdAt: true,
+            updatedAt: true
+          }
+        }
       },
       orderBy: {
         createdAt: "desc"
@@ -3746,9 +3808,16 @@ async function pushToGithub(projectId: string, repoUrl: string) {
 // REST: Real-time aggregated project stats for admin panel
 app.get("/api/admin/stats", { preHandler: [authMiddleware, requireRole(["admin"])] }, async (req: FastifyRequest, reply: FastifyReply) => {
   try {
-    const projectCount = await prisma.project.count();
-    const runsCount = await prisma.agentRun.count();
-    const runs = await prisma.agentRun.findMany();
+    const [projectCount, runs] = await Promise.all([
+      prisma.project.count(),
+      prisma.agentRun.findMany({
+        select: {
+          costInfo: true,
+          logs: true
+        }
+      })
+    ]);
+    const runsCount = runs.length;
 
     let totalCostUSD = 0;
     let totalTokens = 0;
@@ -3811,7 +3880,26 @@ const start = async () => {
   }
 };
 
+const shutdown = async (signal: string) => {
+  console.log(`[Orchestrator] Received ${signal}. Shutting down gracefully...`);
+  for (const clients of sseClients.values()) {
+    for (const res of clients) {
+      try { res.end(); } catch { }
+    }
+  }
+  sseClients.clear();
+  try {
+    await app.close();
+  } catch { }
+  try {
+    await prisma.$disconnect();
+  } catch { }
+  process.exit(0);
+};
+
 if (process.env.NODE_ENV !== "test") {
+  process.on("SIGINT", () => { void shutdown("SIGINT"); });
+  process.on("SIGTERM", () => { void shutdown("SIGTERM"); });
   start();
 }
 
