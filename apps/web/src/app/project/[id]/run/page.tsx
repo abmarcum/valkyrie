@@ -465,6 +465,7 @@ export default function RunPipeline() {
     let isTerminal = false;
     let sseConnected = false;
     let pollTimeout: ReturnType<typeof setTimeout> | null = null;
+    let activeController: AbortController | null = null;
     let cancelled = false;
 
     const scheduleNextPoll = () => {
@@ -483,10 +484,12 @@ export default function RunPipeline() {
     // Helper to fetch latest run state via REST
     const fetchRunState = async () => {
       try {
+        activeController = new AbortController();
         const res = await fetch(`${ORCHESTRATOR_URL}/api/projects/${id}/run`, {
           headers: {
             "Authorization": `Bearer ${token}`
-          }
+          },
+          signal: activeController.signal
         });
         if (res.ok) {
           const data = await res.json();
@@ -503,7 +506,17 @@ export default function RunPipeline() {
             files: data.files || []
           });
           if (data.logs && Array.isArray(data.logs) && data.logs.length > 0) {
-            setLogs(data.logs);
+            setLogs(prev => {
+              const incoming = data.logs as LogMessage[];
+              if (
+                prev.length === incoming.length &&
+                prev[prev.length - 1]?.message === incoming[incoming.length - 1]?.message &&
+                prev[prev.length - 1]?.timestamp === incoming[incoming.length - 1]?.timestamp
+              ) {
+                return prev;
+              }
+              return incoming;
+            });
           }
           if (data.status) {
             if (TERMINAL_STATUSES.has(data.status)) {
@@ -522,8 +535,10 @@ export default function RunPipeline() {
             }));
           }
         }
-      } catch (e) {
-        console.error("Error fetching run state via REST:", e);
+      } catch (e: any) {
+        if (e?.name !== "AbortError") {
+          console.error("Error fetching run state via REST:", e);
+        }
       } finally {
         scheduleNextPoll();
       }
@@ -574,6 +589,7 @@ export default function RunPipeline() {
 
     return () => {
       cancelled = true;
+      if (activeController) activeController.abort();
       if (pollTimeout) clearTimeout(pollTimeout);
       eventSource.close();
     };

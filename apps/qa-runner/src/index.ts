@@ -21,6 +21,47 @@ export function resolveSafePath(baseDir: string, ...segments: string[]): string 
   if (!resolvedTarget.startsWith(resolvedBase + path.sep)) {
     return null;
   }
+
+  // Verify neither target nor existing ancestor directory is a symlink escaping baseDir
+  let realBase: string;
+  try {
+    realBase = fs.existsSync(resolvedBase) ? fs.realpathSync(resolvedBase) : resolvedBase;
+  } catch {
+    return null;
+  }
+
+  try {
+    if (fs.existsSync(resolvedTarget)) {
+      if (fs.lstatSync(resolvedTarget).isSymbolicLink()) return null;
+      const realTarget = fs.realpathSync(resolvedTarget);
+      if (!realTarget.startsWith(realBase + path.sep)) {
+        return null;
+      }
+      return resolvedTarget;
+    }
+  } catch {
+    return null;
+  }
+
+  let probe = path.dirname(resolvedTarget);
+  while (probe && probe.startsWith(resolvedBase) && probe !== resolvedBase) {
+    if (fs.existsSync(probe)) {
+      try {
+        if (fs.lstatSync(probe).isSymbolicLink()) return null;
+        const realProbe = fs.realpathSync(probe);
+        if (realProbe !== realBase && !realProbe.startsWith(realBase + path.sep)) {
+          return null;
+        }
+        break;
+      } catch {
+        return null;
+      }
+    }
+    const parent = path.dirname(probe);
+    if (parent === probe) break;
+    probe = parent;
+  }
+
   return resolvedTarget;
 }
 
