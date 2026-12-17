@@ -2,251 +2,210 @@
   <img src="docs/valkyrie-logo.jpg" alt="Valkyrie Logo" width="400" />
 </p>
 
-# Valkyrie: Autonomous Codebase Builder & Telemetry
+# Valkyrie: Autonomous Multi-Agent Software Factory
 
-Valkyrie is an autonomous AI agent platform designed to specify, build, verify, audit, and deploy production-grade software applications. Powered by a provider-agnostic engine, Valkyrie supports **Google Gemini**, **Anthropic Claude**, **OpenAI GPT**, and local **Ollama** models, coordinating specialized agents through a rigorous generation, self-correcting validation, and SRE deployment lifecycle.
+Valkyrie is a full-stack autonomous AI software engineering platform that specifies, architects, synthesizes, audits, verifies, iterates on, and deploys production-grade software applications. Powered by a provider-agnostic LLM engine supporting **Google Gemini**, **Anthropic Claude**, **OpenAI GPT**, and local **Ollama** models with **automatic cross-provider failover**, Valkyrie orchestrates specialized engineering agents through a contract-first dependency DAG, tool-using surgical repair loops, automated QA testing, and SRE deployment workflows.
 
 ---
 
-## 📸 Platform Overview & Telemetry Screenshots
+## Documentation Index
+
+- **[Architecture & Codegen Pipeline](docs/architecture.md)** — Contract-first DAG waves, tool-using repair & iteration loops, prompt caching, cross-provider failover, wave checkpoints, and brownfield repository import.
+- **[Security & Governance Model](docs/security.md)** — AES-256-GCM secret vault, scrypt password auth & `HttpOnly` cookies, RBAC, symlink/path-traversal guards, static OWASP scanner, sandbox isolation, rate limiting, and spend budgets.
+- **[Production Deployment Guide](docs/vercel_deployment.md)** — Split deployment across Vercel (Next.js frontend), persistent Cloud VM/Docker/Kubernetes (Fastify orchestrator + QA runner), and PostgreSQL.
+- **[Orchestrator Backend & API Reference](apps/orchestrator/README.md)** — Complete REST & SSE endpoint reference, module layout, and container instructions.
+- **[QA Runner & MCP Server Guide](apps/qa-runner/README.md)** — Multi-language test runner daemon and stdio Model Context Protocol (MCP) server tools.
+- **[Web Dashboard Guide](apps/web/README.md)** — Apple-inspired light UI, starter blueprints, DAG visualization, inline spec editor, unified diff viewer, and Admin control panel.
+
+---
+
+## Platform Overview
 
 <p align="center">
-  <b>Builder Dashboard & Project Specification</b><br />
+  <b>Builder Dashboard &amp; Project Specification</b><br />
   <img src="docs/valkyrie-dashboard-screenshot.jpg" alt="Valkyrie Dashboard Screenshot" width="900" />
 </p>
 
 <br />
 
 <p align="center">
-  <b>Agent Pipeline Execution & Real-Time Telemetry Dashboard</b><br />
+  <b>Agent Pipeline Execution &amp; Real-Time Telemetry</b><br />
   <img src="docs/valkyrie-project-screenshot.jpg" alt="Valkyrie Project Execution Screenshot" width="900" />
 </p>
 
 ---
 
-## 🚀 Key Platform Capabilities
+## Key Platform Capabilities
 
-- 🌐 **6-Language Multi-Framework Suite**: Generates production code in **Go** (Fiber/Gin), **TypeScript** (Next.js/Node), **Python** (FastAPI/Django), **Java** (Spring Boot/Maven), **C++** (CMake/STL), and **C#** (.NET 8/ASP.NET Core).
-- 🎛 **Configurable Source Code Scope**: Dictate application source code boundaries:
-  - ⚡ **Small Scope**: 2–4 core code files (Microservices & Utilities)
-  - 📦 **Medium Scope**: 5–8 modular code files (Standard Applications)
-  - 🏛 **Large Scope**: 9–15+ code files (Enterprise Multi-Layer Architectures)
-- 🐳 **Live SRE Infrastructure as Code (IaC)**: SRE Deployer agent automatically synthesizes complete multi-environment deployment packages (`Dockerfile`, `docker-compose.yml`, `deploy/k8s/deployment.yaml`, `deploy/terraform/main.tf`) and pushes them to GitHub.
-- 👁 **Interactive File Viewer Modal & Rendered Markup Preview**: Inspect generated files directly in the web UI, toggle between **Rendered Markup** (formatted headers, tables, callouts) and **Raw Code**, and copy snippets to clipboard.
-- 💵 **Per-File LangSmith Cost & Token Badges**: Track token usage and USD costs per file in real-time.
-- 🔄 **Cohere Context Compression Engine**: Compresses PRDs, architecture documents, database specs, and UI guidelines into high-density prompts.
+### Autonomous Code Synthesis & Iteration
+- **Contract-First DAG Synthesis**: Generates a structured `docs/contract.json` manifest (module paths, roles, exported symbols, and dependency edges), partitions files into topological waves, and synthesizes each wave in parallel with upstream public-signature context.
+- **6-Language Multi-Framework Suite**: Generates and verifies code in **Go** (Fiber/Gin), **TypeScript** (Next.js/Node), **Python** (FastAPI/Django), **Java** (Spring Boot/Maven), **C++** (CMake/STL), and **C#** (.NET 8/ASP.NET Core).
+- **Interactive Follow-Up Iteration**: Request new features, refactors, or bug fixes on any completed or imported workspace (`POST /api/projects/:id/iterate`) — the Iteration Agent applies surgical edits via workspace tools without regenerating the repository.
+- **Brownfield Repository Import**: Shallow-clone an existing HTTPS Git repository, automatically detect its language, index public signatures into `docs/imported_context.md`, run an initial OWASP scan, and iterate immediately.
+- **Editable Specs & AI Revisions Before Approval**: During the `AWAITING_APPROVAL` gate, edit `docs/prd.md`, `docs/architecture.md`, `data/database.md`, or `docs/contract.json` inline or submit natural-language revision feedback before launching code synthesis.
+- **Starter Blueprint Templates**: One-click presets on the Dashboard for Go Fiber REST + PostgreSQL, TypeScript SaaS API, Python FastAPI + Redis, and Java Spring Boot.
+
+### Verification, Telemetry & Delivery
+- **Verification & Release Scorecard**: Structured pass/warn/fail scorecard surfacing static OWASP findings (with direct file links), build status, QA test results, and GitHub Pull Request links.
+- **Per-File Unified Diff History**: Every autonomous agent edit (Security Architect, QA fix, Iteration Agent) and inline manual edit automatically records a unified diff viewable inside the File Viewer modal.
+- **GitHub Pull Request Workflow & One-Click `.zip` Export**: Push generated code to a feature branch (`valkyrie/<projectId>`) and open/update a GitHub Pull Request with verification summaries, copy `git clone` commands, or download the entire workspace as a zero-dependency PKZIP archive (`GET /api/projects/:id/download`).
+- **Live SRE Infrastructure as Code (IaC)**: Synthesizes `Dockerfile`, `docker-compose.yml`, `deploy/k8s/deployment.yaml`, `deploy/k8s/service.yaml`, and `deploy/terraform/main.tf` upon QA pass.
+
+### Enterprise Reliability & Security
+- **Resumable Wave Checkpoints & Crash Recovery**: Checkpoints completed waves in PostgreSQL and `.valkyrie/checkpoint.json`. Interrupted runs recover into a resumable `INTERRUPTED` state on restart so completed files are reused on resume.
+- **Spend Budget Caps & Automatic LLM Failover**: Enforce per-run and per-tenant monthly USD spend limits (pausing cleanly at `BUDGET_EXCEEDED` with resumable override) and configure automatic multi-provider failover across Google, Anthropic, OpenAI, and Ollama.
+- **AES-256-GCM Secret Vault & Dual Auth**: Provider API keys are encrypted at rest in `settings.json`; users can sign in via OAuth 2.0 SSO or `scrypt`-verified email/password with `HttpOnly; SameSite=Lax` session cookies and database-enforced RBAC (`admin`, `developer`, `user`, `viewer`).
 
 ---
 
-## 🏗️ Monorepo Architecture
+## Monorepo Architecture
 
-Valkyrie is structured as a TypeScript monorepo containing the following components:
-
-```
+```text
 ├── apps/
-│   ├── orchestrator/       # Fastify server managing LLM pipelines, SRE IaC synthesis & Git pushes
-│   ├── qa-runner/          # Universal compiler & testing CLI (Go, Java, C++, C#, TS, Python) & MCP server
-│   └── web/                # Next.js telemetry dashboard, project milestones, file viewer modal & admin panel
+│   ├── orchestrator/       # Fastify 5 API, DAG codegen engine, tool-using agent loop,
+│   │   ├── src/codegen/    #   contracts, llmClient (failover/caching), sandboxTools, agentLoop, pathSafety, zipBuilder
+│   │   └── src/platform/   #   securityVault, diffTracker, checkpointStore, repoImporter, githubPr
+│   ├── qa-runner/          # Universal multi-language compiler/test daemon & stdio MCP server
+│   └── web/                # Next.js 16 Apple-light UI (blueprints, DAG viewer, diff modal, scorecard, admin)
 ├── packages/
-│   └── db/                 # Prisma database configuration & SQLite seed script
+│   └── db/                 # Prisma schema (PostgreSQL / SQLite prep script) & tenant seed script
 ├── personas/
-│   └── agents.json         # Prompt parameters & temperature models for the agents 
-└── data/                   # Database specifications, connections, & migrations (database.md)
+│   └── agents.json         # System prompts, role definitions, and temperatures for each agent
+└── docs/                   # Architecture, Security, and Production Deployment guides
 ```
 
 ---
 
-## 🤖 Agent Pipeline Flow
+## Agent Pipeline Flow
 
-When a project run is initiated, the orchestrator triggers the agent pipeline sequentially:
-
-```
+```text
 [Product Manager] ──► [Software Architect] ──► [Data Architect] ──► [UI/UX Designer]
-                                                                        │
-                                                                        ▼
-[Developer Agent] ◄───[Validation Audit Loop] ◄─── [Security Architect] (OWASP Top 10)
-      │
-      ▼
-[Immediate Git Commit & push to GitHub]
-      │
-      ▼
-[Tech Writer Agent] (README & API Manuals) ──► [Secondary Push]
-      │
-      ▼
-[QA Engineer (Runner)] (Universal Compiler & Assertion Suite) ───[If failed (Max 8 attempts)]──► [Developer Fix]
-      │
-      ▼
-[SRE Deployer Agent] (Synthesizes Dockerfile, K8s & Terraform IaC) ──► [Final Git Commit & Push]
+                                                                          │
+                                                                          ▼
+                                               [AWAITING_APPROVAL: Inspect DAG / Inline Edit / AI Spec Revisions]
+                                                                          │
+                                                                          ▼
+                                       [Contract-First Topological DAG Waves (Parallel Synthesis + Checkpoints)]
+                                                                          │
+                                                                          ▼
+                               [Static OWASP Scan + Build Check] ──(if issues)──► [Tool-Using Security Repair Loop]
+                                                                          │
+                                                                          ▼
+                                          [Tech Writer (Fast Tier)] ──► [Local Verification-First Git Commit]
+                                                                          │
+                                                                          ▼
+                                 [QA Runner (Containerized Build & Tests)] ──(if failed)──► [Surgical Developer Fix]
+                                                                          │
+                                                                          ▼
+                                  [SRE Deployer (Docker/K8s/Terraform)] ──► [GitHub Push / Automated Pull Request]
+                                                                          │
+                                                                          ▼
+                                          [ACTIVE: Follow-Up Surgical Iterations / Diff Audit / ZIP Download]
 ```
 
 ---
 
-## ⚙️ Configuration & Environment Variables
+## Configuration & Environment Variables
 
-Create a `.env` file at the root of the workspace. A template is provided in [.env.example](.env.example).
+Copy `.env.example` to `.env` at the repository root and configure your keys and secrets:
 
 ```ini
-# Gemini API Key (Default AI Model)
-GEMINI_API_KEY=your-gemini-key
+# Database (PostgreSQL recommended for production; SQLite supported locally)
+DATABASE_URL="postgresql://valkyrie:valkyrie@localhost:5432/valkyrie"
 
-# Optional Anthropic / OpenAI Keys
-ANTHROPIC_API_KEY=your-anthropic-key
-OPENAI_API_KEY=your-openai-key
+# Security & Session Secrets (generate strong random values in production)
+JWT_SECRET="replace-with-strong-random-secret"
+VALKYRIE_ENCRYPTION_KEY="replace-with-strong-vault-passphrase"
+ORCHESTRATOR_INTERNAL_SECRET="replace-with-strong-daemon-secret"
+ALLOWED_ORIGINS="http://localhost:3000"
 
-# Optional Cohere Prompt Compression Key
-COHERE_API_KEY=your-cohere-key
+# LLM Provider API Keys (or configure encrypted keys via /admin UI)
+GEMINI_API_KEY="your-gemini-key"
+ANTHROPIC_API_KEY="your-anthropic-key"
+OPENAI_API_KEY="your-openai-key"
+OLLAMA_IP="http://127.0.0.1:11434"
 
-# Optional LangSmith Tracing Keys
-LANGCHAIN_TRACING_V2=true
-LANGCHAIN_API_KEY=your-langsmith-key
-LANGCHAIN_PROJECT=valkyrie
+# Optional VCS / PR Workflow
+GITHUB_TOKEN="your-github-token"
+GITHUB_PR_WORKFLOW="false"
+
+# Optional Optimization & Observability
+COHERE_API_KEY="your-cohere-key"
+ENABLE_MODEL_ROUTING="true"
+ALLOW_LOCAL_CODE_EXECUTION="false"
+LANGCHAIN_TRACING_V2="false"
+LANGCHAIN_API_KEY="your-langsmith-key"
+LANGCHAIN_PROJECT="valkyrie"
 ```
 
 ---
 
-## 🚀 Local Deployment Instructions
+## Local Development
 
-### 1. Setup Dependencies & DB Schema
-From the monorepo root folder, run:
+### 1. Install Dependencies & Sync Database Schema
 ```bash
-# Install NPM dependencies
-npm install
-
-# Push database schema & seed tenant configurations
-npx prisma db push -w @valkyrie/db
+npm ci
+npm run db:generate -w @valkyrie/db
+npm run db:push -w @valkyrie/db
 ```
 
 ### 2. Start Development Servers
-To boot both the Fastify orchestrator and the Next.js web application, execute:
 ```bash
 npm run dev
 ```
-* **Next.js Dashboard**: [http://localhost:3000](http://localhost:3000)
-* **Central Orchestrator**: [http://localhost:4000](http://localhost:4000)
+- **Web Dashboard**: `http://localhost:3000`
+- **Orchestrator API**: `http://localhost:4000`
+
+### 3. Run Build & Unit Tests
+```bash
+npm run build
+npm test
+```
 
 ---
 
-## 🧪 QA Runner Deployment
+## QA Runner & MCP Server
 
-The Local QA Runner executes in two modes:
-
-### Mode A: One-off QA Pipeline Execution
-Executes universal compiler and test suites (Go, Java, C++, C#, JS, Python):
+### Run One-Off QA Pipeline Verification
 ```bash
 npm run start -w @valkyrie/qa-runner -- --project <project-id>
 ```
 
-### Mode B: Model Context Protocol (MCP) Server
-Launches as a standard MCP `stdio` server, exposing QA execution tools directly to IDE editors or LLMs:
+### Start as a Model Context Protocol (MCP) Server
+Exposes workspace inspection, editing, and QA verification tools (`run_qa_tests`, `verify_app_startup`, `list_files`, `read_file`, `edit_file`) over `stdio`:
 ```bash
 npm run start -w @valkyrie/qa-runner -- --mcp
 ```
 
 ---
 
-## 🐳 Containerized Deployment (Docker & Docker Compose)
+## Containerized Deployment (Docker & Docker Compose)
 
-Valkyrie provides container build definitions for all 3 core microservices:
-
-- **Orchestrator Backend**: [Dockerfile.backend](Dockerfile.backend)
-- **Web Telemetry Dashboard**: [Dockerfile.web](Dockerfile.web)
+All three container definitions run as **non-root users** with multi-stage layer caching:
+- **Orchestrator**: [Dockerfile.backend](Dockerfile.backend)
+- **Web Dashboard**: [Dockerfile.web](Dockerfile.web)
 - **Multi-Language QA Runner**: [apps/qa-runner/Dockerfile](apps/qa-runner/Dockerfile)
 
-### 1. Building Docker Images
+### Quick Start with Docker Compose
 ```bash
-# Build Orchestrator image
-docker build -f Dockerfile.backend -t valkyrie-orchestrator:latest .
-
-# Build Web Dashboard image
-docker build -f Dockerfile.web -t valkyrie-web:latest .
-
-# Build QA Runner image (Go 1.23, Java 17, C++, .NET 8, Python 3)
-docker build -f apps/qa-runner/Dockerfile -t valkyrie-qa-runner:latest .
+docker compose up -d
 ```
 
-### 2. Running Individual Containers (`docker run`)
+### Building Individual Images (`linux/amd64`)
+```bash
+docker build --platform linux/amd64 -f Dockerfile.backend -t valkyrie-orchestrator:latest .
+docker build --platform linux/amd64 -f Dockerfile.web -t valkyrie-web:latest .
+docker build --platform linux/amd64 -f apps/qa-runner/Dockerfile -t valkyrie-qa-runner:latest .
+```
 
-#### A. Orchestrator Backend (`valkyrie-orchestrator`)
-Port `4000`, environment variables, and persistent data volume:
+### Running the QA Runner Daemon Container
 ```bash
 docker run -d \
-  --name valkyrie-orchestrator \
-  -p 4000:4000 \
-  --env-file .env \
-  -v valkyrie-generated-data:/app/generated \
-  valkyrie-orchestrator:latest
+  --name valkyrie-qa-runner \
+  --restart unless-stopped \
+  -e ORCHESTRATOR_URL=http://host.docker.internal:4000 \
+  -e ORCHESTRATOR_INTERNAL_SECRET="$ORCHESTRATOR_INTERNAL_SECRET" \
+  valkyrie-qa-runner:latest
 ```
 
-#### B. Web Telemetry Dashboard (`valkyrie-web`)
-Port `3000`, environment variables, and backend URL connection:
-```bash
-docker run -d \
-  --name valkyrie-web \
-  -p 3000:3000 \
-  --env-file .env \
-  -e PORT=3000 \
-  -e NEXT_PUBLIC_ORCHESTRATOR_URL=http://localhost:4000 \
-  valkyrie-web:latest
-```
-
-#### C. QA Runner Daemon & Single Project Execution (`valkyrie-qa-runner`)
-- **Global Listener Daemon Mode**:
-  ```bash
-  docker run -d \
-    --name valkyrie-qa-runner \
-    --env-file .env \
-    -e ORCHESTRATOR_URL=http://host.docker.internal:4000 \
-    valkyrie-qa-runner:latest
-  ```
-- **Single Project Test Execution**:
-  ```bash
-  docker run --rm \
-    --env-file .env \
-    -e ORCHESTRATOR_URL=http://host.docker.internal:4000 \
-    valkyrie-qa-runner:latest --project <project-id>
-  ```
-
-### 3. Deploying with Docker Compose
-Use `docker-compose.yml` to launch the multi-container stack in one step:
-```bash
-docker-compose up -d
-```
-* **Web Telemetry Dashboard**: [http://localhost:3000](http://localhost:3000)
-* **Central Orchestrator API**: [http://localhost:4000](http://localhost:4000)
-
-### 4. Generic Kubernetes Deployment (Helm / K8s Manifests)
-For generic Kubernetes clusters, deploy containers with environment variables:
-```yaml
-apiVersion: apps/v1
-kind: Deployment
-metadata:
-  name: valkyrie-web
-spec:
-  replicas: 2
-  selector:
-    matchLabels:
-      app: valkyrie-web
-  template:
-    metadata:
-      labels:
-        app: valkyrie-web
-    spec:
-      containers:
-      - name: web
-        image: nas.fooguru.org:30095/valkyrie-web:latest
-        ports:
-        - containerPort: 3000
-        env:
-        - name: PORT
-          value: "3000"
-        - name: NEXT_PUBLIC_ORCHESTRATOR_URL
-          value: "https://valkyrie-api.yourdomain.com"
-```
-
----
-
-## 🚀 Cloud Deployment (Vercel, Render, Railway, K8s)
-
-For production deployment configuration, database migration guides (SQLite to cloud PostgreSQL), monorepo Next.js setup on Vercel, and persistent backend configuration settings on Render or Railway, see the detailed **[Production Deployment Guide](docs/vercel_deployment.md)**.
-
-
+For full cloud deployment instructions (Vercel + Render/Railway/AWS + PostgreSQL), see **[docs/vercel_deployment.md](docs/vercel_deployment.md)**.

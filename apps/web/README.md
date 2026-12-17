@@ -1,86 +1,76 @@
-# Valkyrie Telemetry & Operations Dashboard
+# Valkyrie Web Dashboard (`apps/web`)
 
-This is the Next.js frontend application for Valkyrie. It provides developer interfaces to create projects, monitor active agent logs, track LLM execution costs, manage company directories, and restart runs.
-
----
-
-## 🔌 API-First Decoupled Architecture
-
-* **Zero Direct Database Coupling**: The frontend does **not** connect directly to SQLite or PostgreSQL and carries zero database credentials.
-* **100% API-Routed Data Flow**: All data operations (projects, telemetry streaming, companies, users, settings, and stats) route exclusively through the Fastify Orchestrator API backend.
-* **Centralized Configuration**: Configured via `src/lib/config.ts` using `process.env.NEXT_PUBLIC_ORCHESTRATOR_URL` (defaulting to `http://localhost:4000`).
+The Next.js 16 frontend for Valkyrie, styled with an **Apple Modern Light** aesthetic (clean white and `#F5F5F7` surfaces, frosted translucent headers, SF Pro typography, crisp hairline borders, and non-blocking floating toasts & confirmation sheets).
 
 ---
 
-## 🎨 Dashboard Interfaces
+## Decoupled API-First Architecture
 
-### 🏠 Projects Directory (`/dashboard`)
-* Lists all project profiles linked to the user's tenant organization.
-* **Project Creator**: Configures names, descriptions, caching preferences, and VCS repository routes.
-* **6-Language Selector**: Selects Go, TypeScript, Python, Java, C++, or C#.
-* **Source Code Scope Selector**: Configures Small Scope (2–4 code files), Medium Scope (5–8 code files), or Large Scope (9–15+ code files).
-
-### 🚀 Run Telemetry (`/project/[id]/run`)
-* **Milestone Monitor**: Shows live progress indicators for agent steps:
-  `PM -> Software Architect -> Data Architect -> UI/UX -> Developer -> Security Architect -> Tech Writer -> QA -> SRE Deployer`
-* **Console Terminal**: Streams Server-Sent Event (SSE) console logs and updates automatically.
-* **Planning Approval Gate**: Interactive approval card presented during `AWAITING_APPROVAL` status to review `docs/prd.md`, `docs/architecture.md`, `docs/database.md`, and `docs/ui_ux.md` before developer synthesis.
-* **Interactive File Viewer Modal**: Click any generated file to open an interactive viewer with line numbers, copy-to-clipboard button, and a **Rendered Markup** (formatted Markdown headers, tables, callouts) vs **Raw Code** toggle.
-* **Per-File Cost & Token Badges**: Displays prompt and completion tokens and USD cost badges (`💵 $0.00028`) next to each file.
-
-### 🔒 Administration Panel (`/admin`)
-* Restricted to Admin users.
-* **AI Configurations Form**: Selects the system-wide AI provider (Google, Anthropic, OpenAI, Ollama) and model, saves API keys (masked with password inputs), or configures custom connection endpoints (such as Ollama's local IP address).
-* **Company Profiles Builder**: Provisions tenant organizations (Company ID slug parameter).
-* **Users Creator**: Configures users, company bindings, and RBAC roles.
-* **Telemetry Explorer**: Inspects projects associated with selected companies and calculates total LLM usage statistics.
+- **Zero Direct Database Access**: `apps/web` carries no database drivers or credentials; all state, SSE streams, file reads/writes, diff history, and admin telemetry route exclusively through the Fastify Orchestrator API.
+- **Centralized Configuration**: Configured via `src/lib/config.ts` using `NEXT_PUBLIC_ORCHESTRATOR_URL` (defaults to `http://localhost:4000`).
+- **XSS-Safe Rendering**: Zero `dangerouslySetInnerHTML`; Markdown files render through a safe React AST renderer (`SimpleMarkdownView`) with URL sanitization (`sanitizeExternalUrl` / `sanitizeMarkdownHref`).
 
 ---
 
-## 🔐 Auth & Role-Based Access Control (RBAC)
+## Pages & Features
 
-### Passwordless Username OAuth Flow
-Users log in by entering their username at `/login`. The system issues a JWT containing user details:
-* Username containing `admin` -> Assumes `admin` role.
-* Username containing `viewer` -> Assumes `viewer` role.
-* All other usernames -> Assumes `user` role.
+### Sign In (`/login`)
+- **Dual Authentication Switcher**:
+  - **OAuth 2.0 SSO**: Redirects to `/oauth/authorize` with CSRF `state` nonce validation and `/oauth/callback` token exchange.
+  - **Email & Password**: Submits credentials to `POST /api/auth/login` (`scrypt`-verified on the backend, issuing an `HttpOnly; SameSite=Lax` session cookie).
 
-### RBAC Enforcement matrix:
-* **Viewer**: Read-only access. Telemetry and dashboards are visible, but run creation, pipeline starts, restarts, cancellations, and administration menus are disabled.
-* **User**: Standard developer access. Allowed to create, delete, and configure projects under their company namespace. Admin panel is blocked.
-* **Admin**: Complete system clearance. Able to provision companies, invite users, access analytics, and manage all projects.
+### Builder Dashboard (`/dashboard`)
+- **New App vs. Import Repo Switcher**: Switch between greenfield multi-agent generation and brownfield HTTPS Git repository import (`importRepoUrl`).
+- **Starter Blueprints** (`src/lib/blueprints.ts`): One-click presets (Go Fiber REST + Postgres, TypeScript SaaS API, Python FastAPI + Redis, Java Spring Boot Core) that prefill language, cloud, DB, scope, and production requirements.
+- **Specification Document Upload**: Drag-and-drop `.txt` and `.pdf` specification attachments (parsed server-side via `/api/parse-pdf`, 10 MB limit).
+- **Per-Run Spend Budget Cap**: Configure a USD spend limit per project run alongside 6-language selection, source code scope (`small` / `medium` / `large`), database platform, and GitHub App / PAT configuration.
+- **Active Pipelines Sidebar**: Search by name/language/cloud and filter by status pills (`All`, `Active`, `Approval`, `Running`, `Failed`), with Apple confirmation sheets (`ConfirmDialog`) for workspace deletion.
+
+### Project Run & Workspace (`/project/[id]/run`)
+- **Live Telemetry & Cost Header**: Real-time SSE + visibility-aware REST polling, live cumulative USD spend & token pill, one-click **Download `.zip`**, **Copy Clone**, and **Open PR / View PR** buttons.
+- **Verification & Release Scorecard** (`src/components/VerificationScorecard.tsx`): Structured status cards for Static OWASP Security (with expandable findings linked to files), Build Check, QA Test Suite, and GitHub Pull Request link.
+- **Categorized Collapsible Workspace File Tree**: Organizes workspace files into *Specs & Contracts*, *Source Code*, *Tests*, and *Infrastructure & Config* with quick file filtering.
+- **Visual DAG Wave Preview**: Displays topological synthesis waves, file roles, and dependency edges inside `AWAITING_APPROVAL` and as an expandable card post-approval.
+- **Editable Specs & AI Spec Revisions**: Edit any file inline inside the File Viewer modal (**Edit** mode → `PUT /api/projects/:id/file`) or request AI revisions before approving (`POST /api/projects/:id/revise-specs`).
+- **Per-File Unified Diff Viewer** (`src/components/DiffViewer.tsx`): Inspect `+`/`-` highlighted diffs across every autonomous Security/QA/Iteration change and manual edit inside the File Viewer modal (**Diffs** tab).
+- **Iterate on Workspace**: Prompt bar for completed/imported workspaces (`POST /api/projects/:id/iterate`) to request surgical features or bug fixes with optional automatic GitHub PR creation.
+- **Checkpoint & Budget Recovery Banner**: Displays saved wave progress for `INTERRUPTED` or `BUDGET_EXCEEDED` runs with one-click **Resume from Checkpoint** (and optional cap increase).
+- **Filterable Live Console**: Filter agent logs by `All`, `Errors & Warnings`, `Tools`, `Developer`, `Security`, or `QA` plus live text search, pause/resume auto-scroll, and copy logs.
+
+### Administration Control Panel (`/admin`)
+- Restricted to users with the database-assigned `admin` role.
+- **Live Telemetry KPIs**: Displays real aggregated Total Projects, Pipeline Runs, Total Tokens, Estimated Spend (USD), and Active Engine badge from `/api/admin/stats`.
+- **Swarm AI Engine & Encrypted Vault**: Select provider/model presets, see `AES-256-GCM Encrypted Vault` status and `Configured` key indicators (blank password inputs preserve stored keys), toggle cross-provider **Automatic Provider Failover Chain**, and configure the **Default Per-Run Spend Budget Cap (USD)**.
+- **Company & Monthly Budget Management**: Create tenant companies, inspect per-company projects, and set per-tenant **Monthly Budget Caps (USD)**.
+- **User RBAC Provisioning**: Provision users (with optional initial password), edit RBAC roles inline (`PATCH /api/admin/users/:id`), and remove users with confirmation (`DELETE /api/admin/users/:id`).
 
 ---
 
-## 🐳 Containerized Deployment (Docker)
+## Role-Based Access Control (RBAC)
 
-The web frontend can be built and executed inside a production Docker container using [Dockerfile.web](../../Dockerfile.web):
+Roles are persisted in PostgreSQL and enforced server-side on every endpoint:
+- **`viewer`**: Read-only telemetry, file previews, diffs, and downloads; creation, edits, iterations, restarts, cancellations, and admin routes are disabled.
+- **`user` / `developer`**: Full project creation, repo import, spec editing, approvals, surgical iterations, PR creation, and deletion within their assigned company tenant.
+- **`admin`**: Full platform access across all tenants, global AI engine settings, failover chain, budgets, and user/company management.
+
+---
+
+## Development, Testing & Docker
 
 ```bash
-# Build the Docker image from monorepo root
+# Development server (port 3000)
+npm run dev -w web
+
+# Production build & Vitest unit tests
+npm run build -w web
+npm test -w web
+
+# Build Docker image from monorepo root (non-root user)
 docker build -f Dockerfile.web -t valkyrie-web:latest .
 
-# Run the container
 docker run -p 3000:3000 \
   -e NEXT_PUBLIC_ORCHESTRATOR_URL=https://valkyrie-api.yourdomain.com \
   valkyrie-web:latest
 ```
 
----
-
-## 🚀 Execution Instructions
-
-Run the server independently in development:
-```bash
-# Start development server
-npm run dev
-```
-By default, the server boots on port `3000`.
-
----
-
-## 🚀 Vercel Production Deployment
-
-To host this Next.js app on Vercel and connect it to a cloud hosted Postgres database and orchestrator server, see the **[Valkyrie Production Deployment Guide](../../docs/vercel_deployment.md)**.
-
-
+For cloud deployment instructions, see **[Production Deployment Guide](../../docs/vercel_deployment.md)**.
