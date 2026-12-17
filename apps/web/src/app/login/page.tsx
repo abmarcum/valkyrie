@@ -3,6 +3,7 @@
 import React, { useState, useEffect } from "react";
 import { useRouter } from "next/navigation";
 import { ORCHESTRATOR_URL } from "@/lib/config";
+import { generateSecureRandomHex, getUserSession } from "@/lib/auth";
 
 export default function Login() {
   const [username, setUsername] = useState("");
@@ -10,9 +11,8 @@ export default function Login() {
   const router = useRouter();
 
   useEffect(() => {
-    // If token exists, direct to dashboard
-    const token = localStorage.getItem("token");
-    if (token) {
+    // If valid non-expired token exists, direct to dashboard
+    if (getUserSession()) {
       router.push("/dashboard");
     }
   }, [router]);
@@ -25,12 +25,16 @@ export default function Login() {
     }
     setError("");
     
-    // Redirect to Mock OAuth Authorize endpoint using current domain origin
+    // Redirect to Mock OAuth Authorize endpoint using current domain origin and CSRF state nonce
     const client_id = "valkyrie-web";
     const origin = typeof window !== "undefined" ? window.location.origin : "";
     const redirect_uri = encodeURIComponent(`${origin}/oauth/callback`);
     const response_type = "code";
-    const authUrl = `${ORCHESTRATOR_URL}/oauth/authorize?client_id=${client_id}&redirect_uri=${redirect_uri}&response_type=${response_type}&username=${encodeURIComponent(username.trim())}&state=valk_state`;
+    const state = generateSecureRandomHex(16);
+    if (typeof window !== "undefined") {
+      sessionStorage.setItem("oauth_state", state);
+    }
+    const authUrl = `${ORCHESTRATOR_URL}/oauth/authorize?client_id=${client_id}&redirect_uri=${redirect_uri}&response_type=${response_type}&username=${encodeURIComponent(username.trim())}&state=${encodeURIComponent(state)}`;
     
     window.location.href = authUrl;
   };

@@ -33,16 +33,23 @@ ENV PATH="/usr/local/go/bin:${PATH}"
 # Set working directory
 WORKDIR /app
 
-# Copy lock files and workspace settings
+# Copy workspace manifests first to maximize Docker layer caching
 COPY package.json package-lock.json tsconfig.json ./
-COPY apps/qa-runner ./apps/qa-runner
+COPY apps/qa-runner/package.json ./apps/qa-runner/package.json
 
 # Install workspace dependencies
 RUN npm ci --workspace=@valkyrie/qa-runner
 
+# Copy QA runner source
+COPY apps/qa-runner ./apps/qa-runner
+
 # Build the TS codebase
 WORKDIR /app/apps/qa-runner
 RUN npm run build
+
+# Ensure non-root user owns workspace and sandbox directories before running untrusted code
+RUN mkdir -p /app/apps/qa-runner/sandbox && chown -R node:node /app
+USER node
 
 # Default execution entrypoint
 ENTRYPOINT ["node", "dist/index.js"]

@@ -1,11 +1,17 @@
 import fs from "fs";
 import path from "path";
-import { exec } from "child_process";
-import { 
-  downloadWorkspaceFiles, 
-  generateAIAssertions, 
-  verifyApplicationStartup, 
-  sendReport
+import { execFile } from "child_process";
+import {
+  downloadWorkspaceFiles,
+  generateAIAssertions,
+  verifyApplicationStartup,
+  sendReport,
+  validateTestScriptSafety,
+  isValidProjectId,
+  resolveSafePath,
+  buildSafeSandboxEnv,
+  detectUv,
+  detectPythonBinary
 } from "./index";
 
 // Helper to log debug info to stderr so it doesn't corrupt stdout JSON-RPC channel
@@ -146,8 +152,30 @@ async function handleToolCall(name: string, args: any): Promise<any> {
   if (!projectId) {
     throw new Error("Missing required argument: projectId");
   }
+  if (!isValidProjectId(projectId)) {
+    throw new Error("Invalid projectId format. Only alphanumeric, '_' and '-' characters are allowed.");
+  }
 
   debugLog(`Executing tool call: ${name} for project ${projectId}`);
+
+  const sandboxRoot = path.resolve(__dirname, "../sandbox");
+  const sandboxDir = resolveSafePath(sandboxRoot, projectId);
+  if (!sandboxDir) {
+    throw new Error("Invalid sandbox path.");
+  }
+
+  const writeFilesSafely = (files: Array<{ name: string; content: string }>) => {
+    fs.mkdirSync(sandboxDir, { recursive: true });
+    for (const file of files) {
+      const filePath = resolveSafePath(sandboxDir, file.name);
+      if (!filePath) {
+        debugLog(`Skipping unsafe file path: ${file.name}`);
+        continue;
+      }
+      fs.mkdirSync(path.dirname(filePath), { recursive: true });
+      fs.writeFileSync(filePath, file.content);
+    }
+  };
 
   if (name === "verify_app_startup") {
     const files = await downloadWorkspaceFiles(projectId);
@@ -158,14 +186,7 @@ async function handleToolCall(name: string, args: any): Promise<any> {
       };
     }
 
-    const sandboxDir = path.join(__dirname, "../sandbox", projectId);
-    fs.mkdirSync(sandboxDir, { recursive: true });
-
-    files.forEach(file => {
-      const filePath = path.join(sandboxDir, file.name);
-      fs.mkdirSync(path.dirname(filePath), { recursive: true });
-      fs.writeFileSync(filePath, file.content);
-    });
+    writeFilesSafely(files);
 
     const mainFile = files.find(f => f.name === "main.py" || f.name === "main.js" || f.name === "index.js" || f.name === "app/main.py" || f.name === "app/main.js");
     if (!mainFile) {
@@ -175,9 +196,7 @@ async function handleToolCall(name: string, args: any): Promise<any> {
       };
     }
 
-    const hasUv = await new Promise<boolean>((resolve) => {
-      exec("command -v uv", (err) => resolve(!err));
-    });
+    const hasUv = await detectUv();
 
     const startupResult = await verifyApplicationStartup(sandboxDir, mainFile.name, hasUv);
     if (!startupResult.success) {
@@ -205,25 +224,16 @@ async function handleToolCall(name: string, args: any): Promise<any> {
       };
     }
 
-    const sandboxDir = path.join(__dirname, "../sandbox", projectId);
-    fs.mkdirSync(sandboxDir, { recursive: true });
-
-    files.forEach(file => {
-      const filePath = path.join(sandboxDir, file.name);
-      fs.mkdirSync(path.dirname(filePath), { recursive: true });
-      fs.writeFileSync(filePath, file.content);
-    });
+    writeFilesSafely(files);
 
     // Check startup first
     const mainFile = files.find(f => f.name === "main.py" || f.name === "main.js" || f.name === "index.js" || f.name === "app/main.py" || f.name === "app/main.js");
-    const hasUv = await new Promise<boolean>((resolve) => {
-      exec("command -v uv", (err) => resolve(!err));
-    });
+    const hasUv = await detectUv();
 
     if (mainFile) {
       const startupResult = await verifyApplicationStartup(sandboxDir, mainFile.name, hasUv);
       if (!startupResult.success) {
-        sendReport(projectId, false, startupResult.logs, [startupResult.errorMsg]);
+        await sendReport(projectId, false, startupResult.logs, [startupResult.errorMsg]);
         return {
           content: [{
             type: "text",
@@ -237,57 +247,72 @@ async function handleToolCall(name: string, args: any): Promise<any> {
     // Locate test file
     const testFile = files.find(f => f.name.startsWith("test."));
     if (!testFile) {
-      sendReport(projectId, true, ["No test scripts found. Scaffolding marked successful."], []);
+      await sendReport(projectId, true, ["No test scripts found. Scaffolding marked successful."], []);
       return {
         content: [{ type: "text", text: "No test script file found. Marked success by default." }],
         isError: false
       };
     }
 
+    const testFilePath = resolveSafePath(sandboxDir, testFile.name);
+    if (!testFilePath) {
+      throw new Error(`Rejected unsafe test file path: ${testFile.name}`);
+    }
+
     const ext = testFile.name.endsWith(".js") ? "js" : "py";
     const aiTestContent = await generateAIAssertions(files, testFile.name, ext, projectId);
     if (aiTestContent) {
-      const testFilePath = path.join(sandboxDir, testFile.name);
-      fs.writeFileSync(testFilePath, aiTestContent);
-    }
-
-    let command = "";
-    if (testFile.name.endsWith(".js")) {
-      command = `node "${path.join(sandboxDir, testFile.name)}"`;
-    } else {
-      if (hasUv) {
-        const hasReq = fs.existsSync(path.join(sandboxDir, "requirements.txt"));
-        if (hasReq) {
-          command = `uv run --no-project --with-requirements requirements.txt python "${path.join(sandboxDir, testFile.name)}"`;
-        } else {
-          command = `uv run --no-project python "${path.join(sandboxDir, testFile.name)}"`;
-        }
+      const safetyCheck = validateTestScriptSafety(aiTestContent);
+      if (!safetyCheck.safe) {
+        debugLog(`Rejected unsafe AI-generated test script: ${safetyCheck.reason}`);
       } else {
-        const hasPython3 = await new Promise<boolean>((resolve) => {
-          exec("command -v python3", (err) => resolve(!err));
-        });
-        const binary = hasPython3 ? "python3" : "python";
-        command = `${binary} "${path.join(sandboxDir, testFile.name)}"`;
+        fs.writeFileSync(testFilePath, aiTestContent);
       }
     }
 
+    let testBin = "";
+    let testArgs: string[] = [];
+    if (testFile.name.endsWith(".js")) {
+      testBin = "node";
+      testArgs = [testFilePath];
+    } else {
+      if (hasUv) {
+        const hasReq = fs.existsSync(path.join(sandboxDir, "requirements.txt"));
+        testBin = "uv";
+        testArgs = hasReq
+          ? ["run", "--no-project", "--with-requirements", "requirements.txt", "python", testFilePath]
+          : ["run", "--no-project", "python", testFilePath];
+      } else {
+        testBin = await detectPythonBinary();
+        testArgs = [testFilePath];
+      }
+    }
+
+    const commandDisplay = `${testBin} ${testArgs.join(" ")}`;
+
     return new Promise((resolve) => {
-      exec(command, { cwd: sandboxDir }, (error, stdout, stderr) => {
+      execFile(testBin, testArgs, {
+        cwd: sandboxDir,
+        timeout: 15000,
+        maxBuffer: 10 * 1024 * 1024,
+        env: buildSafeSandboxEnv(sandboxDir)
+      }, async (error, stdout, stderr) => {
         const logs = stdout.split("\n").filter(Boolean);
         const errors = stderr.split("\n").filter(Boolean);
 
-        // Save local logs
+        // Save local logs safely
         try {
-          const genLogDir = path.join(__dirname, "../../../generated", projectId);
-          if (fs.existsSync(genLogDir)) {
-            const logContent = `========================================\n Valkyrie QA Runner Execution Log\n Project: ${projectId}\n Timestamp: ${new Date().toISOString()}\n Command: ${command}\n Status: ${error ? "FAILED" : "PASSED"}\n========================================\n\n[STDOUT]\n${stdout}\n\n[STDERR]\n${stderr || (error ? error.message : "")}\n`;
+          const genRoot = path.resolve(__dirname, "../../../generated");
+          const genLogDir = resolveSafePath(genRoot, projectId);
+          if (genLogDir && fs.existsSync(genLogDir)) {
+            const logContent = `========================================\n Valkyrie QA Runner Execution Log\n Project: ${projectId}\n Timestamp: ${new Date().toISOString()}\n Command: ${commandDisplay}\n Status: ${error ? "FAILED" : "PASSED"}\n========================================\n\n[STDOUT]\n${stdout}\n\n[STDERR]\n${stderr || (error ? error.message : "")}\n`;
             fs.writeFileSync(path.join(genLogDir, "qa_runner.log"), logContent, "utf-8");
           }
         } catch (e) {}
 
         if (error) {
           errors.push(error.message);
-          sendReport(projectId, false, logs, errors);
+          await sendReport(projectId, false, logs, errors);
           resolve({
             content: [{
               type: "text",
@@ -296,7 +321,7 @@ async function handleToolCall(name: string, args: any): Promise<any> {
             isError: true
           });
         } else {
-          sendReport(projectId, true, logs, errors);
+          await sendReport(projectId, true, logs, errors);
           resolve({
             content: [{
               type: "text",
