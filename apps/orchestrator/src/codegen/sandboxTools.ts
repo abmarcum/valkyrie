@@ -4,6 +4,7 @@ import { execFile } from "child_process";
 import { promisify } from "util";
 import { isGitInternalPath, isValidFilePath, resolveSafePathNoSymlink } from "./pathSafety";
 import type { ToolDefinition } from "./llmClient";
+import { recordFileChange } from "../platform/diffTracker";
 
 const execFileAsync = promisify(execFile);
 const MAX_WRITE_FILE_BYTES = 512 * 1024; // 512 KB
@@ -129,7 +130,7 @@ export function listWorkspaceFiles(projectDir: string): Array<{ path: string; si
   const walk = (dir: string, relBase: string) => {
     const entries = fs.readdirSync(dir);
     for (const entry of entries) {
-      if (entry === ".git" || entry === "node_modules" || entry === ".next" || entry === "dist" || entry === "build" || entry === "__pycache__") {
+      if (entry === ".git" || entry === ".valkyrie" || entry === "node_modules" || entry === ".next" || entry === "dist" || entry === "build" || entry === "__pycache__") {
         continue;
       }
       const fullPath = path.join(dir, entry);
@@ -155,9 +156,10 @@ export function applySurgicalEdit(
   projectDir: string,
   filePath: string,
   oldText: string,
-  newText: string
+  newText: string,
+  agentName: string = "Agent"
 ): ToolExecutionResult {
-  if (!filePath || !isValidFilePath(filePath) || isGitInternalPath(filePath)) {
+  if (!filePath || !isValidFilePath(filePath) || isGitInternalPath(filePath) || filePath.startsWith(".valkyrie/")) {
     return { content: `Error: Invalid file path '${filePath}'.`, isError: true };
   }
   const safePath = resolveSafePathNoSymlink(projectDir, filePath);
@@ -193,6 +195,13 @@ export function applySurgicalEdit(
     return { content: `Error: Resulting file exceeds maximum allowed size (${MAX_WRITE_FILE_BYTES} bytes).`, isError: true };
   }
   fs.writeFileSync(safePath, updated, "utf-8");
+  recordFileChange(projectDir, {
+    filePath,
+    agent: agentName,
+    before: current,
+    after: updated,
+    reason: "Surgical edit"
+  });
   return {
     content: `Successfully updated '${filePath}' (${current.length} -> ${updated.length} chars).`,
     isError: false,
@@ -454,7 +463,8 @@ export async function executeSandboxTool(
   projectDir: string,
   language: string,
   toolName: string,
-  input: Record<string, unknown>
+  input: Record<string, unknown>,
+  agentName: string = "Agent"
 ): Promise<ToolExecutionResult> {
   if (toolName === "list_files") {
     const files = listWorkspaceFiles(projectDir);
@@ -500,14 +510,15 @@ export async function executeSandboxTool(
       projectDir,
       String(input.path || "").trim(),
       String(input.oldText || ""),
-      String(input.newText || "")
+      String(input.newText || ""),
+      agentName
     );
   }
 
   if (toolName === "write_file") {
     const filePath = String(input.path || "").trim();
     const content = typeof input.content === "string" ? input.content : "";
-    if (!filePath || !isValidFilePath(filePath) || isGitInternalPath(filePath)) {
+    if (!filePath || !isValidFilePath(filePath) || isGitInternalPath(filePath) || filePath.startsWith(".valkyrie/")) {
       return { content: `Error: Invalid file path '${filePath}'.`, isError: true };
     }
     if (Buffer.byteLength(content, "utf-8") > MAX_WRITE_FILE_BYTES) {
@@ -517,8 +528,16 @@ export async function executeSandboxTool(
     if (!safePath) {
       return { content: `Error: Rejected unsafe path '${filePath}'.`, isError: true };
     }
+    const previousContent = fs.existsSync(safePath) ? fs.readFileSync(safePath, "utf-8") : "";
     fs.mkdirSync(path.dirname(safePath), { recursive: true });
     fs.writeFileSync(safePath, content, "utf-8");
+    recordFileChange(projectDir, {
+      filePath,
+      agent: agentName,
+      before: previousContent,
+      after: content,
+      reason: previousContent ? "File rewritten" : "File created"
+    });
     return {
       content: `Wrote ${content.length} chars to '${filePath}'.`,
       isError: false,

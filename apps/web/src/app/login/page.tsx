@@ -6,7 +6,10 @@ import { ORCHESTRATOR_URL } from "@/lib/config";
 import { generateSecureRandomHex, getUserSession } from "@/lib/auth";
 
 export default function Login() {
+  const [authMode, setAuthMode] = useState<"oauth" | "password">("oauth");
   const [username, setUsername] = useState("");
+  const [password, setPassword] = useState("");
+  const [submitting, setSubmitting] = useState(false);
   const [error, setError] = useState("");
   const router = useRouter();
 
@@ -37,6 +40,35 @@ export default function Login() {
     const authUrl = `${ORCHESTRATOR_URL}/oauth/authorize?client_id=${client_id}&redirect_uri=${redirect_uri}&response_type=${response_type}&username=${encodeURIComponent(username.trim())}&state=${encodeURIComponent(state)}`;
     
     window.location.href = authUrl;
+  };
+
+  const handlePasswordLogin = async (e: React.FormEvent) => {
+    e.preventDefault();
+    if (!username.trim() || !password) {
+      setError("Please enter both your email/username and password.");
+      return;
+    }
+    setError("");
+    setSubmitting(true);
+    try {
+      const res = await fetch(`${ORCHESTRATOR_URL}/api/auth/login`, {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        credentials: "include",
+        body: JSON.stringify({ email: username.trim(), password })
+      });
+      const data = await res.json().catch(() => ({}));
+      if (res.ok && data.access_token) {
+        localStorage.setItem("token", data.access_token);
+        router.push("/dashboard");
+      } else {
+        setError(data.error || "Invalid credentials.");
+      }
+    } catch {
+      setError("Unable to connect to authentication server.");
+    } finally {
+      setSubmitting(false);
+    }
   };
 
   return (
@@ -70,14 +102,40 @@ export default function Login() {
               Welcome back
             </h1>
             <p className="text-sm text-[#6E6E73]">
-              Sign in with OAuth 2.0 to access your multi-agent workspaces.
+              Sign in to access your multi-agent workspaces.
             </p>
           </div>
 
-          <form onSubmit={handleOAuthLogin} className="space-y-5">
+          {/* Apple Segmented Auth Mode Switcher */}
+          <div className="grid grid-cols-2 bg-[#F5F5F7] p-1 rounded-2xl border border-black/[0.05]">
+            <button
+              type="button"
+              onClick={() => { setAuthMode("oauth"); setError(""); }}
+              className={`py-2 rounded-xl text-xs font-medium transition-all cursor-pointer ${
+                authMode === "oauth"
+                  ? "bg-white text-[#1D1D1F] shadow-xs"
+                  : "text-[#6E6E73] hover:text-[#1D1D1F]"
+              }`}
+            >
+              OAuth 2.0 SSO
+            </button>
+            <button
+              type="button"
+              onClick={() => { setAuthMode("password"); setError(""); }}
+              className={`py-2 rounded-xl text-xs font-medium transition-all cursor-pointer ${
+                authMode === "password"
+                  ? "bg-white text-[#1D1D1F] shadow-xs"
+                  : "text-[#6E6E73] hover:text-[#1D1D1F]"
+              }`}
+            >
+              Email &amp; Password
+            </button>
+          </div>
+
+          <form onSubmit={authMode === "oauth" ? handleOAuthLogin : handlePasswordLogin} className="space-y-5">
             <div>
               <label className="block text-xs font-medium text-[#6E6E73] mb-1.5">
-                Username
+                {authMode === "oauth" ? "Username" : "Email or Username"}
               </label>
               <input
                 type="text"
@@ -87,10 +145,31 @@ export default function Login() {
                 className="w-full bg-white border border-[#D2D2D7] rounded-xl px-4 py-3 text-sm text-[#1D1D1F] placeholder:text-[#86868B] focus:outline-none focus:border-[#0071E3] focus:ring-4 focus:ring-[#0071E3]/15 transition-all"
                 required
               />
-              <p className="text-[11px] text-[#86868B] mt-2 leading-relaxed">
-                New accounts are provisioned automatically with developer access. Administrators can assign roles from the Admin panel.
-              </p>
+              {authMode === "oauth" && (
+                <p className="text-[11px] text-[#86868B] mt-2 leading-relaxed">
+                  New accounts are provisioned automatically with developer access. Administrators can assign roles from the Admin panel.
+                </p>
+              )}
             </div>
+
+            {authMode === "password" && (
+              <div>
+                <label className="block text-xs font-medium text-[#6E6E73] mb-1.5">
+                  Password
+                </label>
+                <input
+                  type="password"
+                  placeholder="Enter your password"
+                  value={password}
+                  onChange={(e) => setPassword(e.target.value)}
+                  className="w-full bg-white border border-[#D2D2D7] rounded-xl px-4 py-3 text-sm text-[#1D1D1F] placeholder:text-[#86868B] focus:outline-none focus:border-[#0071E3] focus:ring-4 focus:ring-[#0071E3]/15 transition-all"
+                  required
+                />
+                <p className="text-[11px] text-[#86868B] mt-2 leading-relaxed">
+                  Credentials are verified via scrypt and issue an HttpOnly session cookie.
+                </p>
+              </div>
+            )}
 
             {error && (
               <div className="p-3 rounded-xl bg-red-50 border border-red-200/80 text-xs text-red-600 font-medium">
@@ -100,9 +179,14 @@ export default function Login() {
 
             <button
               type="submit"
-              className="w-full py-3 rounded-xl bg-[#0071E3] hover:bg-[#0077ED] active:scale-[0.99] text-white font-medium transition-all shadow-sm text-sm cursor-pointer"
+              disabled={submitting}
+              className="w-full py-3 rounded-xl bg-[#0071E3] hover:bg-[#0077ED] active:scale-[0.99] text-white font-medium transition-all shadow-sm text-sm disabled:opacity-50 cursor-pointer"
             >
-              Sign In via OAuth 2.0
+              {authMode === "oauth"
+                ? "Sign In via OAuth 2.0"
+                : submitting
+                ? "Signing In..."
+                : "Sign In with Password"}
             </button>
           </form>
         </div>

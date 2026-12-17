@@ -1,0 +1,183 @@
+"use client";
+
+import React, { useState } from "react";
+
+export interface SecurityFinding {
+  file: string;
+  line: number;
+  severity: "high" | "medium";
+  rule: string;
+  message: string;
+}
+
+export interface VerificationScorecardData {
+  overallStatus: "pass" | "warn" | "fail" | "pending";
+  security: {
+    status: "pass" | "warn" | "fail";
+    highCount: number;
+    mediumCount: number;
+    findings: SecurityFinding[];
+  };
+  build: {
+    status: "pass" | "fail" | "pending";
+    summary: string;
+  };
+  tests: {
+    status: "pass" | "fail" | "pending";
+    summary: string;
+  };
+  updatedAt: string;
+}
+
+function statusBadge(status: "pass" | "warn" | "fail" | "pending") {
+  if (status === "pass") return "bg-emerald-50 text-emerald-700 border-emerald-200/80";
+  if (status === "warn") return "bg-amber-50 text-amber-800 border-amber-200/80";
+  if (status === "fail") return "bg-red-50 text-red-600 border-red-200/80";
+  return "bg-[#F5F5F7] text-[#6E6E73] border-black/[0.08]";
+}
+
+export function VerificationScorecard({
+  scorecard,
+  prUrl,
+  onOpenFile
+}: {
+  scorecard: VerificationScorecardData;
+  prUrl?: string | null;
+  onOpenFile?: (filePath: string) => void;
+}) {
+  const [showFindings, setShowFindings] = useState(false);
+
+  return (
+    <div className="bg-white border border-black/[0.06] rounded-3xl p-5 sm:p-6 shadow-[0_2px_16px_rgba(0,0,0,0.04)] space-y-4">
+      <div className="flex flex-wrap items-center justify-between gap-2">
+        <div>
+          <h2 className="text-base font-semibold tracking-[-0.02em] text-[#1D1D1F]">
+            Verification &amp; Release Scorecard
+          </h2>
+          <p className="text-xs text-[#6E6E73] mt-0.5">
+            Structured OWASP static audit, build check, and automated QA status
+          </p>
+        </div>
+        <span
+          className={`px-2.5 py-0.5 rounded-full text-[11px] font-semibold uppercase border ${statusBadge(
+            scorecard.overallStatus
+          )}`}
+        >
+          {scorecard.overallStatus}
+        </span>
+      </div>
+
+      <div className="grid grid-cols-1 sm:grid-cols-3 gap-3">
+        {/* Security OWASP */}
+        <div className="rounded-2xl bg-[#FAFAFC] border border-black/[0.06] p-3.5 space-y-1.5">
+          <div className="flex items-center justify-between">
+            <span className="text-[11px] font-medium text-[#86868B] uppercase tracking-wider">
+              Security OWASP
+            </span>
+            <span
+              className={`px-2 py-0.5 rounded-full text-[10px] font-semibold uppercase border ${statusBadge(
+                scorecard.security.status
+              )}`}
+            >
+              {scorecard.security.status}
+            </span>
+          </div>
+          <p className="text-xs font-medium text-[#1D1D1F]">
+            {scorecard.security.highCount} high • {scorecard.security.mediumCount} medium
+          </p>
+          {scorecard.security.findings.length > 0 && (
+            <button
+              type="button"
+              onClick={() => setShowFindings((prev) => !prev)}
+              className="text-[11px] font-medium text-[#0071E3] hover:underline cursor-pointer"
+            >
+              {showFindings ? "Hide findings" : `Inspect ${scorecard.security.findings.length} finding(s)`}
+            </button>
+          )}
+        </div>
+
+        {/* Build */}
+        <div className="rounded-2xl bg-[#FAFAFC] border border-black/[0.06] p-3.5 space-y-1.5">
+          <div className="flex items-center justify-between">
+            <span className="text-[11px] font-medium text-[#86868B] uppercase tracking-wider">
+              Build Check
+            </span>
+            <span
+              className={`px-2 py-0.5 rounded-full text-[10px] font-semibold uppercase border ${statusBadge(
+                scorecard.build.status
+              )}`}
+            >
+              {scorecard.build.status}
+            </span>
+          </div>
+          <p className="text-xs text-[#6E6E73] leading-snug">{scorecard.build.summary}</p>
+        </div>
+
+        {/* QA Tests */}
+        <div className="rounded-2xl bg-[#FAFAFC] border border-black/[0.06] p-3.5 space-y-1.5">
+          <div className="flex items-center justify-between">
+            <span className="text-[11px] font-medium text-[#86868B] uppercase tracking-wider">
+              QA Test Suite
+            </span>
+            <span
+              className={`px-2 py-0.5 rounded-full text-[10px] font-semibold uppercase border ${statusBadge(
+                scorecard.tests.status
+              )}`}
+            >
+              {scorecard.tests.status}
+            </span>
+          </div>
+          <p className="text-xs text-[#6E6E73] leading-snug">
+            {scorecard.tests.summary}
+          </p>
+          {prUrl && (
+            <a
+              href={prUrl}
+              target="_blank"
+              rel="noopener noreferrer"
+              className="inline-block text-[11px] font-medium text-[#0071E3] hover:underline"
+            >
+              View Pull Request →
+            </a>
+          )}
+        </div>
+      </div>
+
+      {showFindings && scorecard.security.findings.length > 0 && (
+        <div className="space-y-1.5 pt-2 border-t border-black/[0.06]">
+          {scorecard.security.findings.map((finding, idx) => (
+            <div
+              key={`${finding.file}-${finding.line}-${idx}`}
+              className="flex flex-wrap items-center justify-between gap-2 px-3 py-2 rounded-xl bg-[#FAFAFC] border border-black/[0.06] text-xs"
+            >
+              <div className="min-w-0">
+                <span
+                  className={`inline-block mr-2 px-1.5 py-0.5 rounded text-[10px] font-semibold uppercase ${
+                    finding.severity === "high"
+                      ? "bg-red-50 text-red-600"
+                      : "bg-amber-50 text-amber-800"
+                  }`}
+                >
+                  {finding.severity}
+                </span>
+                <span className="font-mono font-medium text-[#1D1D1F]">
+                  {finding.file}:{finding.line}
+                </span>
+                <span className="text-[#6E6E73] ml-2">{finding.message}</span>
+              </div>
+              {onOpenFile && (
+                <button
+                  type="button"
+                  onClick={() => onOpenFile(finding.file)}
+                  className="text-[11px] font-medium text-[#0071E3] hover:underline shrink-0 cursor-pointer"
+                >
+                  Open
+                </button>
+              )}
+            </div>
+          ))}
+        </div>
+      )}
+    </div>
+  );
+}
