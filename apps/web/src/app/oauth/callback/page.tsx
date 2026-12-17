@@ -62,22 +62,24 @@ function OAuthCallbackHandler() {
   }, [searchParams, router]);
 
   return (
-    <div className="w-full max-w-md bg-slate-900/40 border border-slate-800 rounded-2xl p-8 backdrop-blur-md text-center space-y-4 shadow-2xl">
-      <div className="w-12 h-12 rounded-full border-t-2 border-violet-500 animate-spin mx-auto mb-2" />
-      <h2 className="text-xl font-bold tracking-tight">Valkyrie Authentication</h2>
+    <div className="w-full max-w-md bg-white border border-black/[0.08] rounded-3xl p-8 text-center space-y-4 shadow-[0_8px_30px_rgba(0,0,0,0.06)]">
+      {!error && (
+        <div className="w-10 h-10 rounded-full border-2 border-[#E5E5EA] border-t-[#0071E3] animate-spin mx-auto mb-2" />
+      )}
+      <h2 className="text-xl font-semibold tracking-[-0.02em] text-[#1D1D1F]">Valkyrie Authentication</h2>
       
       {error ? (
         <div className="space-y-4">
-          <p className="text-sm text-rose-500 font-medium">{error}</p>
+          <p className="text-sm text-red-600 font-medium">{error}</p>
           <button
             onClick={() => router.push("/login")}
-            className="px-4 py-2 rounded-lg bg-slate-950 border border-slate-800 hover:border-slate-700 text-xs font-bold transition-all"
+            className="px-5 py-2.5 rounded-full bg-[#0071E3] hover:bg-[#0077ED] text-white text-xs font-medium transition-colors cursor-pointer"
           >
-            Back to Login
+            Back to Sign In
           </button>
         </div>
       ) : (
-        <p className="text-sm text-slate-400 font-medium">{status}</p>
+        <p className="text-sm text-[#6E6E73]">{status}</p>
       )}
     </div>
   );
@@ -85,12 +87,12 @@ function OAuthCallbackHandler() {
 
 export default function OAuthCallback() {
   return (
-    <div className="min-h-screen bg-slate-950 text-slate-100 flex items-center justify-center font-sans">
+    <div className="min-h-screen bg-[#F5F5F7] text-[#1D1D1F] flex items-center justify-center px-6 font-sans">
       <Suspense fallback={
-        <div className="w-full max-w-md bg-slate-900/40 border border-slate-800 rounded-2xl p-8 backdrop-blur-md text-center space-y-4 shadow-2xl">
-          <div className="w-12 h-12 rounded-full border-t-2 border-violet-500 animate-spin mx-auto mb-2" />
-          <h2 className="text-xl font-bold tracking-tight">Valkyrie Authentication</h2>
-          <p className="text-sm text-slate-400 font-medium">Loading callback context...</p>
+        <div className="w-full max-w-md bg-white border border-black/[0.08] rounded-3xl p-8 text-center space-y-4 shadow-[0_8px_30px_rgba(0,0,0,0.06)]">
+          <div className="w-10 h-10 rounded-full border-2 border-[#E5E5EA] border-t-[#0071E3] animate-spin mx-auto mb-2" />
+          <h2 className="text-xl font-semibold tracking-[-0.02em] text-[#1D1D1F]">Valkyrie Authentication</h2>
+          <p className="text-sm text-[#6E6E73]">Loading callback context...</p>
         </div>
       }>
         <OAuthCallbackHandler />

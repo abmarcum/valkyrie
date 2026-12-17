@@ -2,84 +2,85 @@ import React from "react";
 
 export default function Home() {
   return (
-    <div className="min-h-screen bg-slate-950 text-slate-100 flex flex-col justify-between font-sans">
+    <div className="min-h-screen bg-white text-[#1D1D1F] flex flex-col justify-between font-sans">
 
       {/* Header */}
-      <header className="max-w-7xl w-full mx-auto px-6 h-20 flex items-center justify-between">
-        <a href="/" className="flex items-center space-x-3 hover:opacity-90 transition-opacity">
-          <img
-            src="/valkyrie-logo.jpg"
-            alt="Valkyrie Logo"
-            className="w-8 h-8 rounded-lg object-cover shadow-lg shadow-indigo-500/20 border border-indigo-500/30"
-          />
-          <span className="font-extrabold text-xl tracking-tight bg-gradient-to-r from-violet-400 to-indigo-400 bg-clip-text text-transparent">
-            VALKYRIE
-          </span>
-        </a>
-        <a
-          href="/login"
-          className="px-4 py-2 rounded-lg bg-slate-900 border border-slate-800 hover:border-slate-700 hover:text-slate-200 text-sm font-semibold transition-all"
-        >
-          Dashboard Login
-        </a>
+      <header className="sticky top-0 z-50 bg-white/80 backdrop-blur-xl border-b border-black/[0.06]">
+        <div className="max-w-6xl w-full mx-auto px-6 h-16 flex items-center justify-between">
+          <a href="/" className="flex items-center space-x-2.5 hover:opacity-80 transition-opacity">
+            <img
+              src="/valkyrie-logo.jpg"
+              alt="Valkyrie Logo"
+              className="w-8 h-8 rounded-xl object-cover shadow-sm ring-1 ring-black/[0.08]"
+            />
+            <span className="font-semibold text-lg tracking-[-0.02em] text-[#1D1D1F]">
+              Valkyrie
+            </span>
+          </a>
+          <a
+            href="/login"
+            className="px-4 py-1.5 rounded-full bg-[#F5F5F7] hover:bg-[#E8E8ED] text-[#1D1D1F] text-sm font-medium transition-colors"
+          >
+            Sign In
+          </a>
+        </div>
       </header>
 
       {/* Hero Section */}
-      <main className="flex-1 max-w-5xl mx-auto px-6 flex flex-col items-center justify-center text-center space-y-8">
+      <main className="flex-1 max-w-5xl mx-auto px-6 py-20 flex flex-col items-center justify-center text-center space-y-7">
 
-        {/* Badge */}
-        <div className="inline-flex items-center space-x-2 px-3 py-1 rounded-full bg-violet-500/10 border border-violet-500/20 text-xs text-violet-400 font-semibold uppercase tracking-wider">
-          <span>⚡ Next-Gen Enterprise App Scaffolder</span>
+        {/* Eyebrow Badge */}
+        <div className="inline-flex items-center space-x-2 px-3.5 py-1 rounded-full bg-[#0071E3]/[0.08] border border-[#0071E3]/15 text-xs text-[#0071E3] font-medium tracking-tight">
+          <span>Next-Gen Enterprise App Scaffolder</span>
         </div>
 
         {/* Hero Title */}
-        <h1 className="text-5xl md:text-7xl font-extrabold tracking-tight max-w-4xl leading-[1.1] bg-gradient-to-r from-slate-100 via-slate-100 to-indigo-400 bg-clip-text text-transparent">
-          Orchestrate Agents to Build User Defined Applications
+        <h1 className="text-5xl md:text-7xl font-semibold tracking-[-0.035em] max-w-4xl leading-[1.06] text-[#1D1D1F]">
+          Orchestrate Agents to Build Production Applications.
         </h1>
 
         {/* Hero Subtitle */}
-        <p className="max-w-2xl text-lg text-slate-400 leading-relaxed">
-          Provide your specifications and deployment environments. Valkyrie launches collaborative product, architecture, security, performance, cost, and SRE agents to construct, scan, and deploy production-ready applications.
+        <p className="max-w-2xl text-lg md:text-xl text-[#6E6E73] leading-relaxed font-normal tracking-[-0.01em]">
+          Provide your specifications and deployment targets. Valkyrie coordinates product, architecture, security, QA, and SRE agents to design, verify, and deploy complete applications.
         </p>
 
         {/* CTA Actions */}
-        <div className="flex flex-col sm:flex-row gap-4 pt-4">
+        <div className="flex flex-col sm:flex-row gap-3.5 pt-3">
           <a
             href="/login"
-            className="px-8 py-4 rounded-xl bg-gradient-to-r from-violet-600 to-indigo-600 hover:from-violet-500 hover:to-indigo-500 text-white font-bold transition-all shadow-lg shadow-indigo-500/30 flex items-center justify-center text-base"
+            className="px-7 py-3.5 rounded-full bg-[#0071E3] hover:bg-[#0077ED] active:scale-[0.98] text-white font-medium transition-all shadow-sm flex items-center justify-center text-base"
           >
             Launch Builder Dashboard
           </a>
           <a
             href="/admin"
-            className="px-8 py-4 rounded-xl bg-slate-900 border border-slate-800 hover:border-slate-700 text-slate-300 font-semibold transition-all flex items-center justify-center text-base"
+            className="px-7 py-3.5 rounded-full bg-[#F5F5F7] hover:bg-[#E8E8ED] active:scale-[0.98] text-[#1D1D1F] font-medium transition-all flex items-center justify-center text-base"
           >
             Admin Control Panel
           </a>
         </div>
 
-        {/* Flow visual layout */}
-        <div className="w-full max-w-4xl border border-slate-900 bg-slate-950 p-1.5 rounded-2xl shadow-2xl relative mt-16 overflow-hidden">
-          <div className="absolute inset-0 bg-gradient-to-t from-slate-950 via-transparent to-transparent z-10" />
-          <div className="border border-slate-800 bg-slate-900/10 rounded-xl p-8 flex flex-col md:flex-row items-center justify-around gap-6 font-mono text-xs text-slate-500">
-            <div className="flex items-center space-x-2">
+        {/* Workflow Strip */}
+        <div className="w-full max-w-4xl rounded-3xl bg-[#F5F5F7] border border-black/[0.06] p-8 mt-14 shadow-[0_2px_16px_rgba(0,0,0,0.03)]">
+          <div className="flex flex-col md:flex-row items-center justify-between gap-6 text-xs font-medium text-[#6E6E73]">
+            <div className="flex items-center space-x-2.5 bg-white px-4 py-2.5 rounded-2xl border border-black/[0.05] shadow-xs">
+              <span className="w-2 h-2 rounded-full bg-[#0071E3]" />
+              <span className="text-[#1D1D1F]">1. Enter Specs</span>
+            </div>
+            <div className="hidden md:block h-[1px] flex-1 bg-black/[0.08]" />
+            <div className="flex items-center space-x-2.5 bg-white px-4 py-2.5 rounded-2xl border border-black/[0.05] shadow-xs">
               <span className="w-2 h-2 rounded-full bg-indigo-500" />
-              <span>1. Enter Specs</span>
+              <span className="text-[#1D1D1F]">2. Contract &amp; DAG</span>
             </div>
-            <div className="h-[1px] w-8 bg-slate-850 md:w-16" />
-            <div className="flex items-center space-x-2">
-              <span className="w-2 h-2 rounded-full bg-violet-500" />
-              <span>2. Multi-Agent Debate</span>
+            <div className="hidden md:block h-[1px] flex-1 bg-black/[0.08]" />
+            <div className="flex items-center space-x-2.5 bg-white px-4 py-2.5 rounded-2xl border border-black/[0.05] shadow-xs">
+              <span className="w-2 h-2 rounded-full bg-amber-500" />
+              <span className="text-[#1D1D1F]">3. Security &amp; QA Loop</span>
             </div>
-            <div className="h-[1px] w-8 bg-slate-850 md:w-16" />
-            <div className="flex items-center space-x-2">
-              <span className="w-2 h-2 rounded-full bg-amber-500 animate-pulse" />
-              <span>3. QA Local Testing Loop</span>
-            </div>
-            <div className="h-[1px] w-8 bg-slate-850 md:w-16" />
-            <div className="flex items-center space-x-2">
+            <div className="hidden md:block h-[1px] flex-1 bg-black/[0.08]" />
+            <div className="flex items-center space-x-2.5 bg-white px-4 py-2.5 rounded-2xl border border-black/[0.05] shadow-xs">
               <span className="w-2 h-2 rounded-full bg-emerald-500" />
-              <span>4. SRE Deployment</span>
+              <span className="text-[#1D1D1F]">4. SRE Deployment</span>
             </div>
           </div>
         </div>
@@ -87,12 +88,12 @@ export default function Home() {
       </main>
 
       {/* Footer */}
-      <footer className="border-t border-slate-900 py-8 bg-slate-950/40 text-center text-xs text-slate-600 font-mono">
-        <div className="max-w-7xl mx-auto px-6 flex flex-col sm:flex-row items-center justify-between gap-4">
+      <footer className="border-t border-black/[0.06] py-6 bg-[#F5F5F7]/70 text-xs text-[#86868B]">
+        <div className="max-w-6xl mx-auto px-6 flex flex-col sm:flex-row items-center justify-between gap-4">
           <p>© 2026 Valkyrie Inc. All rights reserved.</p>
           <div className="flex space-x-6">
-            <a href="https://github.com" className="hover:text-slate-400">GitHub App</a>
-            <a href="/admin" className="hover:text-slate-400">Telemetry Specs</a>
+            <a href="https://github.com" target="_blank" rel="noopener noreferrer" className="hover:text-[#1D1D1F] transition-colors">GitHub App</a>
+            <a href="/admin" className="hover:text-[#1D1D1F] transition-colors">Telemetry Specs</a>
           </div>
         </div>
       </footer>
@@ -100,4 +101,3 @@ export default function Home() {
     </div>
   );
 }
-
