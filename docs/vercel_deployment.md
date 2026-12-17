@@ -1,160 +1,134 @@
 # Valkyrie Production Deployment Guide (Vercel & Cloud Hosting)
 
-This document provides step-by-step instructions to deploy the Valkyrie multi-agent workspace platform to production.
+This guide covers deploying Valkyrie to production using a split architecture: **Vercel** (or Docker/K8s) for the Next.js frontend, a **persistent container host** (Render, Railway, AWS ECS/EC2, or Kubernetes) for the Fastify orchestrator and QA runner, and **managed PostgreSQL** (Neon, Supabase, or RDS).
 
-## 🏛️ Production Architecture Overview
+---
 
-Valkyrie is structured as a monorepo consisting of a Next.js frontend, a Fastify backend, and a shared database client. Because the orchestrator runs **long-running agent workflows** (which exceed Serverless function execution timeouts) and **saves generated codebases to local sandbox directories**, a split-deployment model is required:
+## Production Architecture Overview
 
-```
+Because the Orchestrator runs long-lived multi-agent DAG workflows, streams Server-Sent Events (SSE), and manages local workspace sandboxes (`generated/<projectId>/`), it should run on a persistent server or container rather than short-lived serverless functions.
+
+```text
                   ┌──────────────────────┐
                   │   Vercel Hosting     │
-                  │  (Next.js Frontend)  │
+                  │  (apps/web Next.js)  │
                   └──────────┬───────────┘
-                             │
-            HTTPS API Calls  │
+                             │ HTTPS REST + SSE
                              ▼
- ┌───────────────────────────────────────────────────────┐
- │                   Cloud VM Hosting                    │
- │    (Fastify Orchestrator Backend & QA sandbox)        │
- │              Render / Railway / AWS                   │
- └──────────────────────────┬────────────────────────────┘
-                            │
-            Prisma Client   │
-                            ▼
-                  ┌──────────────────────┐
-                  │    Cloud Database    │
-                  │   PostgreSQL Neon    │
-                  └──────────────────────┘
+ ┌────────────────────────────────────────────────────────┐
+ │             Persistent Container Host                  │
+ │   (apps/orchestrator Fastify 5 + /app/generated vol)   │
+ │             Render / Railway / AWS / K8s               │
+ └─────────────┬──────────────────────────┬───────────────┘
+               │ Prisma Client            │ HTTP + x-valkyrie-qa-key
+               ▼                          ▼
+     ┌───────────────────┐     ┌─────────────────────────┐
+     │ Managed Postgres  │     │  QA Runner Container    │
+     │ Neon / RDS / etc. │     │  (apps/qa-runner)       │
+     └───────────────────┘     └─────────────────────────┘
 ```
-
-1. **Frontend (Vercel)**: Hosts the Next.js dashboard (`apps/web`).
-2. **Backend (Render / Railway / AWS)**: Hosts the Fastify API (`apps/orchestrator`) on a persistent server instance to support file system sandboxes and unlimited execution timeouts.
-3. **Database (Neon / Supabase)**: Serverless PostgreSQL database to replace the local SQLite file.
 
 ---
 
-## 💾 Step 1: Migrate Database to PostgreSQL
+## Step 1: Provision PostgreSQL & Push Schema
 
-SQLite is stateless and read-only on serverless/container platforms. We need to transition Prisma to PostgreSQL.
+[packages/db/prisma/schema.prisma](../packages/db/prisma/schema.prisma) defaults to `postgresql` and includes models for `Tenant` (with `monthlyBudgetUsd`), `User` (with `passwordHash`), `Project` (with `prUrl` and `budgetUsd`), `AgentRun` (with `verificationReport` and `checkpointJson`), and `CodeAnalysisCache`.
 
-1. Create a serverless PostgreSQL database on **[Neon](https://neon.tech/)** or **[Supabase](https://supabase.com/)**.
-2. Open [packages/db/prisma/schema.prisma](file:///Users/andrew/ai-workspace/code/valkyrie/packages/db/prisma/schema.prisma) and change the database provider to `postgresql`:
-   ```prisma
-   datasource db {
-     provider = "postgresql"
-     url      = env("DATABASE_URL")
-   }
-   ```
-3. Set your local `.env` `DATABASE_URL` to your PostgreSQL connection string:
+1. Provision a PostgreSQL instance on **[Neon](https://neon.tech/)**, **[Supabase](https://supabase.com/)**, or AWS RDS.
+2. Set `DATABASE_URL` in your environment:
    ```env
-   DATABASE_URL="postgresql://user:password@ep-cool-sun-123456.us-east-2.aws.neon.tech/valkyrie?sslmode=require"
+   DATABASE_URL="postgresql://user:password@your-postgres-host:5432/valkyrie?sslmode=require"
    ```
-4. Push the schema migrations to PostgreSQL:
+3. Generate the Prisma client and push the schema:
    ```bash
-   npx prisma db push
+   npm run db:generate -w @valkyrie/db
+   npm run db:push -w @valkyrie/db
    ```
 
 ---
 
-## 🌐 Step 2: Deploy Backend to Render, Railway, AWS ECR, or Docker Hub
+## Step 2: Deploy the Orchestrator Backend
 
-To support continuous stream log connections (SSE) and persistent code generation files, deploy `apps/orchestrator` as a containerized service.
+A production multi-layer, non-root Dockerfile is provided at [Dockerfile.backend](../Dockerfile.backend):
 
-### 🐳 1. Dockerfile Configuration ([Dockerfile.backend](file:///Users/andrew/ai-workspace/code/valkyrie/Dockerfile.backend))
-A production-optimized Dockerfile targeted for **Linux AMD64 (x86_64)** is included in the monorepo root:
-
-```dockerfile
-FROM node:24-bookworm-slim
-
-WORKDIR /app
-
-# Copy monorepo configuration and lockfiles
-COPY package.json package-lock.json tsconfig.json ./
-COPY apps/orchestrator ./apps/orchestrator
-COPY packages/db ./packages/db
-
-# Install dependencies
-RUN npm ci
-
-# Generate Prisma client and compile TypeScript orchestrator backend
-RUN npx prisma generate --schema=packages/db/prisma/schema.prisma
-RUN npm run build --workspace=@valkyrie/orchestrator
-
-EXPOSE 4000
-
-# Start production Fastify orchestrator backend
-CMD ["node", "apps/orchestrator/dist/index.js"]
-```
-
-### 🔨 2. Build the Docker Image for Linux AMD64
-Build the container image targeting `linux/amd64` architecture (crucial when building on Apple Silicon / macOS):
 ```bash
+# Build for linux/amd64 (important when building from Apple Silicon)
 docker build --platform linux/amd64 -t valkyrie-orchestrator:latest -f Dockerfile.backend .
 ```
 
-### 📤 3. Push Image to a Container Registry
+### Push to a Container Registry
+- **GitHub Container Registry (GHCR)**:
+  ```bash
+  echo "$GHCR_PAT" | docker login ghcr.io -u <your-org> --password-stdin
+  docker tag valkyrie-orchestrator:latest ghcr.io/<your-org>/valkyrie-orchestrator:latest
+  docker push ghcr.io/<your-org>/valkyrie-orchestrator:latest
+  ```
+- **Docker Hub**:
+  ```bash
+  docker tag valkyrie-orchestrator:latest <your-org>/valkyrie-orchestrator:latest
+  docker push <your-org>/valkyrie-orchestrator:latest
+  ```
+- **AWS ECR**:
+  ```bash
+  aws ecr get-login-password --region <region> | docker login --username AWS --password-stdin <account-id>.dkr.ecr.<region>.amazonaws.com
+  docker tag valkyrie-orchestrator:latest <account-id>.dkr.ecr.<region>.amazonaws.com/valkyrie-orchestrator:latest
+  docker push <account-id>.dkr.ecr.<region>.amazonaws.com/valkyrie-orchestrator:latest
+  ```
 
-#### Option A: Docker Hub
-```bash
-# Log in to Docker Hub
-docker login
+### Required & Recommended Backend Environment Variables
 
-# Tag and push image
-docker tag valkyrie-orchestrator:latest <your-dockerhub-username>/valkyrie-orchestrator:latest
-docker push <your-dockerhub-username>/valkyrie-orchestrator:latest
-```
+| Variable | Required | Description |
+| :--- | :---: | :--- |
+| `PORT` | Yes | Port to listen on (default `4000`). |
+| `NODE_ENV` | Yes | Set to `production` (enables `Secure` cookie flag). |
+| `DATABASE_URL` | Yes | PostgreSQL connection string. |
+| `JWT_SECRET` | Yes | Strong random secret for signing session JWTs. |
+| `VALKYRIE_ENCRYPTION_KEY` | Yes | Strong passphrase for AES-256-GCM encryption of stored LLM API keys. |
+| `ORCHESTRATOR_INTERNAL_SECRET` | Yes | Shared secret authenticating QA Runner daemon requests (`x-valkyrie-qa-key`). |
+| `ALLOWED_ORIGINS` | Yes | Comma-separated allowed frontend origins (e.g. `https://valkyrie.yourdomain.com`). |
+| `GEMINI_API_KEY` / `ANTHROPIC_API_KEY` / `OPENAI_API_KEY` | Optional | Provider API keys (alternatively configured & encrypted in `/admin`). |
+| `GITHUB_TOKEN` | Optional | GitHub PAT or GitHub App credentials for remote pushes and PR creation. |
+| `GITHUB_PR_WORKFLOW` | Optional | Set `true` to push to `valkyrie/<projectId>` branches and open PRs automatically after QA passes. |
+| `ALLOW_LOCAL_CODE_EXECUTION` | Recommended `false` | Keeps untrusted generated test execution isolated inside the QA Runner container. |
 
-#### Option B: GitHub Container Registry (GHCR)
-```bash
-# Log in to GHCR (using a Personal Access Token with write:packages permission)
-echo $GHCR_PAT | docker login ghcr.io -u <your-github-username> --password-stdin
-
-# Tag and push image
-docker tag valkyrie-orchestrator:latest ghcr.io/<your-github-username>/valkyrie-orchestrator:latest
-docker push ghcr.io/<your-github-username>/valkyrie-orchestrator:latest
-```
-
-#### Option C: AWS Elastic Container Registry (ECR)
-```bash
-# Authenticate Docker to AWS ECR
-aws ecr get-login-password --region <region> | docker login --username AWS --password-stdin <aws_account_id>.dkr.ecr.<region>.amazonaws.com
-
-# Tag and push image
-docker tag valkyrie-orchestrator:latest <aws_account_id>.dkr.ecr.<region>.amazonaws.com/valkyrie-orchestrator:latest
-docker push <aws_account_id>.dkr.ecr.<region>.amazonaws.com/valkyrie-orchestrator:latest
-```
-
-### ⚙️ 4. Environment Variables
-Configure these variables in your cloud hosting provider:
-* `PORT`: `4000`
-* `DATABASE_URL`: Your PostgreSQL connection string.
-* `GITHUB_TOKEN`: Personal Access Token or GitHub App credentials.
-* API Keys (`GEMINI_API_KEY`, `ANTHROPIC_API_KEY`, `OPENAI_API_KEY`, or `OLLAMA_IP`).
+Mount a persistent volume at `/app/generated` so generated workspaces, `.valkyrie/checkpoint.json` checkpoints, and `.valkyrie/history.json` diff logs survive container restarts.
 
 ---
 
-## ⚡ Step 3: Deploy Frontend to Vercel
+## Step 3: Deploy the Next.js Frontend to Vercel
 
-1. Connect your GitHub repository to **[Vercel](https://vercel.com/)**.
-2. Select your repository and configure the **Project Settings**:
-   * **Framework Preset**: `Next.js`
-   * **Root Directory**: `apps/web`
-3. Expand **Build and Development Settings**:
-   * **Build Command**: `cd ../.. && npm run build --filter=web`
-   * **Output Directory**: `Default (.next)`
-   * **Install Command**: `cd ../.. && npm install`
-4. Add the following **Environment Variable**:
-   * `NEXT_PUBLIC_ORCHESTRATOR_URL`: The HTTPS URL of your hosted Fastify backend (e.g. `https://valkyrie-api.fooguru.org`).
-   * *Note: The Next.js frontend routes 100% of data traffic through the Fastify API and does NOT require direct database connections or `DATABASE_URL` credentials.*
+1. Connect your repository to **[Vercel](https://vercel.com/)**.
+2. Configure **Project Settings**:
+   - **Framework Preset**: `Next.js`
+   - **Root Directory**: `apps/web`
+   - **Install Command**: `cd ../.. && npm ci`
+   - **Build Command**: `cd ../.. && npm run build --workspace=web`
+3. Add the environment variable:
+   - `NEXT_PUBLIC_ORCHESTRATOR_URL`: HTTPS URL of your hosted Orchestrator (e.g. `https://valkyrie-api.yourdomain.com`).
+4. Ensure `ALLOWED_ORIGINS` on the Orchestrator includes your Vercel domain so CORS and `HttpOnly` session cookies work properly.
 5. Click **Deploy**.
 
 ---
 
-## 🧪 Step 4: Expose Local QA Runner
+## Step 4: Deploy the Isolated QA Runner Daemon
 
-The Local QA Runner is designed to run locally inside your test sandboxes. Set the `ORCHESTRATOR_URL` environment variable to point to your cloud hosted backend:
+Build and run the multi-language QA Runner container pointing at your production orchestrator:
 
 ```bash
-docker run -e ORCHESTRATOR_URL=https://valkyrie-api.fooguru.org valkyrie-qa-runner --project <projectId>
+docker build --platform linux/amd64 -f apps/qa-runner/Dockerfile -t valkyrie-qa-runner:latest .
+
+docker run -d \
+  --name valkyrie-qa-runner \
+  --restart unless-stopped \
+  -e ORCHESTRATOR_URL=https://valkyrie-api.yourdomain.com \
+  -e ORCHESTRATOR_INTERNAL_SECRET="$ORCHESTRATOR_INTERNAL_SECRET" \
+  valkyrie-qa-runner:latest
 ```
+
+---
+
+## Step 5: Verify & Harden
+
+1. Sign in as an admin, open `/admin`, verify **AES-256-GCM Encrypted Vault** is active, configure your primary model + failover chain, and set a **Default Per-Run Spend Budget Cap (USD)**.
+2. Set monthly spend budgets on tenant companies and provision team members with explicit RBAC roles (`admin`, `developer`, `user`, `viewer`).
+3. See **[Security & Governance Model](security.md)** for the full production hardening checklist.
