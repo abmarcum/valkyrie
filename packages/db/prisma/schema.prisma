@@ -25,6 +25,8 @@ model User {
   tenant    Tenant   @relation(fields: [tenantId], references: [id], onDelete: Cascade)
   createdAt DateTime @default(now())
   updatedAt DateTime @updatedAt
+
+  @@index([tenantId])
 }
 
 model Project {
@@ -44,6 +46,9 @@ model Project {
   analysisCache       CodeAnalysisCache[]
   createdAt           DateTime           @default(now())
   updatedAt           DateTime           @updatedAt
+
+  @@index([tenantId])
+  @@index([createdAt])
 }
 
 model AgentRun {
@@ -55,6 +60,9 @@ model AgentRun {
   costInfo   String   // SQLite JSON stored as string: Cost tracking: { promptTokens, completionTokens, costUSD }
   createdAt  DateTime @default(now())
   updatedAt  DateTime @updatedAt
+
+  @@index([projectId])
+  @@index([status])
 }
 
 model CodeAnalysisCache {
@@ -66,4 +74,6 @@ model CodeAnalysisCache {
   analysisResult String // Cached agent check results (e.g. security audits, performance scans)
   createdAt      DateTime @default(now())
   updatedAt      DateTime @updatedAt
+
+  @@index([projectId])
 }

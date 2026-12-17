@@ -17,6 +17,21 @@ if (dotenv) {
   }
 }
 
+function redactDatabaseUrl(rawUrl) {
+  if (!rawUrl) return "default";
+  try {
+    const parsed = new URL(rawUrl);
+    if (parsed.username || parsed.password) {
+      parsed.username = parsed.username ? "***" : "";
+      parsed.password = parsed.password ? "***" : "";
+    }
+    return parsed.toString();
+  } catch (e) {
+    // Fallback redaction for non-URL connection strings (e.g. sqlite file paths)
+    return rawUrl.replace(/\/\/[^@/\s]+@/g, "//***:***@");
+  }
+}
+
 const schemaPath = path.join(__dirname, "../prisma/schema.prisma");
 if (fs.existsSync(schemaPath)) {
   let schemaContent = fs.readFileSync(schemaPath, "utf8");
@@ -26,6 +41,6 @@ if (fs.existsSync(schemaPath)) {
   const updatedContent = schemaContent.replace(/provider\s*=\s*"[^"]+"/, `provider = "${provider}"`);
   if (updatedContent !== schemaContent) {
     fs.writeFileSync(schemaPath, updatedContent);
-    console.log(`[PrismaSchema] Automatically set provider = "${provider}" for DATABASE_URL (${dbUrl || "default"}).`);
+    console.log(`[PrismaSchema] Automatically set provider = "${provider}" for DATABASE_URL (${redactDatabaseUrl(dbUrl)}).`);
   }
 }
