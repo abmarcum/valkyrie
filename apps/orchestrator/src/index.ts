@@ -3,17 +3,15 @@ import fastifyCors from "@fastify/cors";
 import { ServerResponse } from "http";
 import fs from "fs";
 import path from "path";
-import { exec, execFile } from "child_process";
+import { execFile } from "child_process";
 import { promisify } from "util";
 import crypto from "crypto";
 import { RunTree } from "langsmith";
 import dotenv from "dotenv";
-import Anthropic from "@anthropic-ai/sdk";
 import { CohereClient } from "cohere-ai";
 import { prisma } from "@valkyrie/db";
 import jwt from "jsonwebtoken";
 
-const execAsync = promisify(exec);
 const execFileAsync = promisify(execFile);
 
 // Load local environment variables from workspace root by climbing directory ancestry
@@ -38,11 +36,11 @@ function loadEnv() {
 }
 loadEnv();
 
-const app = Fastify({ logger: false });
+const app = Fastify({ logger: false, bodyLimit: 10 * 1024 * 1024 });
 const PORT = Number(process.env.PORT) || 4000;
 
 const allowedOrigins = process.env.ALLOWED_ORIGINS
-  ? process.env.ALLOWED_ORIGINS.split(",").map(s => s.trim())
+  ? process.env.ALLOWED_ORIGINS.split(",").map(s => s.trim()).filter(Boolean)
   : true;
 
 app.register(fastifyCors, { origin: allowedOrigins });
@@ -51,8 +49,11 @@ app.register(fastifyCors, { origin: allowedOrigins });
 app.addHook("onSend", async (request, reply) => {
   reply.header("X-Content-Type-Options", "nosniff");
   reply.header("X-Frame-Options", "DENY");
-  reply.header("X-XSS-Protection", "1; mode=block");
   reply.header("Referrer-Policy", "strict-origin-when-cross-origin");
+  reply.header("Permissions-Policy", "camera=(), microphone=(), geolocation=()");
+  if (request.protocol === "https") {
+    reply.header("Strict-Transport-Security", "max-age=31536000; includeSubDomains");
+  }
 });
 
 // Seeding standard tenant on startup
@@ -73,9 +74,149 @@ async function seedDatabase() {
 }
 
 const JWT_SECRET = process.env.JWT_SECRET || crypto.randomBytes(32).toString("hex");
+if (!process.env.JWT_SECRET && process.env.NODE_ENV !== "test") {
+  console.warn("[Security] Warning: JWT_SECRET is not set. Using an ephemeral random secret; tokens will invalidate on restart.");
+}
+if (!process.env.ORCHESTRATOR_INTERNAL_SECRET && process.env.NODE_ENV !== "test") {
+  console.warn("[Security] Warning: ORCHESTRATOR_INTERNAL_SECRET is not set. Falling back to default development secret.");
+}
 
-// Mock OAuth database in-memory code mapping
-const authCodes = new Map<string, { username: string }>();
+// Security helper functions
+export function isValidProjectId(id: unknown): id is string {
+  return typeof id === "string" && /^[a-zA-Z0-9_-]{1,128}$/.test(id);
+}
+
+export function resolveSafePath(baseDir: string, ...segments: string[]): string | null {
+  for (const seg of segments) {
+    if (typeof seg !== "string" || seg.includes("\0")) {
+      return null;
+    }
+  }
+  const resolvedBase = path.resolve(baseDir);
+  const resolvedTarget = path.resolve(resolvedBase, ...segments);
+  if (!resolvedTarget.startsWith(resolvedBase + path.sep)) {
+    return null;
+  }
+  return resolvedTarget;
+}
+
+export function safeCompareSecret(provided: string, expected: string): boolean {
+  if (!provided || !expected) return false;
+  const hashA = crypto.createHash("sha256").update(provided).digest();
+  const hashB = crypto.createHash("sha256").update(expected).digest();
+  return crypto.timingSafeEqual(hashA, hashB);
+}
+
+export function maskApiKey(key: string): string {
+  if (!key) return "";
+  if (key.length <= 8) return "********";
+  return `${key.slice(0, 4)}...${key.slice(-4)}`;
+}
+
+function isMaskedApiKey(value: string, existing: string): boolean {
+  if (!value) return false;
+  return value === maskApiKey(existing);
+}
+
+export function validateOllamaUrl(rawUrl: string): boolean {
+  try {
+    const parsed = new URL(rawUrl);
+    if (parsed.protocol !== "http:" && parsed.protocol !== "https:") {
+      return false;
+    }
+    const hostname = parsed.hostname.toLowerCase();
+    const blockedHosts = new Set([
+      "169.254.169.254",
+      "169.254.170.2",
+      "metadata.google.internal",
+      "metadata",
+      "fd00:ec2::254",
+      "[fd00:ec2::254]"
+    ]);
+    if (blockedHosts.has(hostname)) {
+      return false;
+    }
+    return true;
+  } catch {
+    return false;
+  }
+}
+
+export function validateRedirectUri(rawUri: string, origins: string[] | true = allowedOrigins): boolean {
+  try {
+    const parsed = new URL(rawUri);
+    if (parsed.protocol !== "http:" && parsed.protocol !== "https:") {
+      return false;
+    }
+    if (parsed.username || parsed.password) {
+      return false;
+    }
+    if (Array.isArray(origins)) {
+      return origins.includes(parsed.origin);
+    }
+    // When ALLOWED_ORIGINS is not explicitly configured, restrict callback redirects to /oauth/callback
+    return parsed.pathname === "/oauth/callback";
+  } catch {
+    return false;
+  }
+}
+
+export function extractGithubRepoPath(vcsRepoUrl: string): string | null {
+  if (!vcsRepoUrl || typeof vcsRepoUrl !== "string") return null;
+  let repoPath = vcsRepoUrl.trim();
+  if (repoPath.startsWith("https://github.com/")) {
+    repoPath = repoPath.slice("https://github.com/".length);
+  } else if (repoPath.startsWith("http://github.com/")) {
+    repoPath = repoPath.slice("http://github.com/".length);
+  } else if (repoPath.startsWith("github.com/")) {
+    repoPath = repoPath.slice("github.com/".length);
+  }
+  repoPath = repoPath.replace(/\.git$/, "").replace(/\/+$/, "");
+  if (!/^[a-zA-Z0-9_.-]+\/[a-zA-Z0-9_.-]+$/.test(repoPath) || repoPath.includes("..")) {
+    return null;
+  }
+  return repoPath;
+}
+
+function getInternalSecret(): string {
+  return process.env.ORCHESTRATOR_INTERNAL_SECRET || "valkyrie_internal_daemon_secret";
+}
+
+function authenticateDaemonOrUser(req: FastifyRequest): { authorized: boolean; isDaemon: boolean; user: any | null } {
+  const internalKeyHeader = req.headers["x-valkyrie-qa-key"];
+  const internalKey = Array.isArray(internalKeyHeader) ? internalKeyHeader[0] : internalKeyHeader;
+  if (internalKey && safeCompareSecret(internalKey, getInternalSecret())) {
+    return { authorized: true, isDaemon: true, user: null };
+  }
+
+  const authHeader = req.headers.authorization;
+  if (authHeader && authHeader.startsWith("Bearer ")) {
+    try {
+      const user = jwt.verify(authHeader.substring(7), JWT_SECRET) as any;
+      return { authorized: true, isDaemon: false, user };
+    } catch {
+      return { authorized: false, isDaemon: false, user: null };
+    }
+  }
+
+  return { authorized: false, isDaemon: false, user: null };
+}
+
+const VALID_USER_ROLES = new Set(["admin", "user", "developer", "viewer", "sre", "qa"]);
+const AUTH_CODE_TTL_MS = 5 * 60 * 1000;
+const MAX_PENDING_AUTH_CODES = 1000;
+
+// Mock OAuth database in-memory code mapping with expiration
+const authCodes = new Map<string, { username: string; expiresAt: number }>();
+
+function pruneExpiredAuthCodes() {
+  const now = Date.now();
+  for (const [code, entry] of authCodes.entries()) {
+    if (entry.expiresAt <= now) {
+      authCodes.delete(code);
+    }
+  }
+}
 
 // Load/Save Settings persistence
 const SETTINGS_FILE = path.join(__dirname, "../settings.json");
@@ -164,7 +305,7 @@ function loadSettings(): SystemSettings {
 
 function saveSettings(settings: SystemSettings) {
   try {
-    fs.writeFileSync(SETTINGS_FILE, JSON.stringify(settings, null, 2), "utf-8");
+    fs.writeFileSync(SETTINGS_FILE, JSON.stringify(settings, null, 2), { encoding: "utf-8", mode: 0o600 });
   } catch (e) {
     console.error("Failed to save settings:", e);
   }
@@ -286,44 +427,69 @@ export function requireRole(roles: string[]) {
 const sseClients = new Map<string, ServerResponse[]>();
 
 function notifyClients(projectId: string, payload: any) {
-  const clients = sseClients.get(projectId) || [];
-  clients.forEach(res => {
-    res.write(`data: ${JSON.stringify(payload)}\n\n`);
-  });
+  const clients = sseClients.get(projectId);
+  if (!clients || clients.length === 0) return;
+  const serialized = `data: ${JSON.stringify(payload)}\n\n`;
+  const activeClients: ServerResponse[] = [];
+  for (const res of clients) {
+    if (res.writableEnded || res.destroyed) continue;
+    try {
+      res.write(serialized);
+      activeClients.push(res);
+    } catch {
+      // Drop broken client connections
+    }
+  }
+  if (activeClients.length === 0) {
+    sseClients.delete(projectId);
+  } else if (activeClients.length !== clients.length) {
+    sseClients.set(projectId, activeClients);
+  }
 }
 
 // Public OAuth 2.0 Auth Endpoint
 app.get("/oauth/authorize", async (req: FastifyRequest, reply: FastifyReply) => {
-  const { client_id, redirect_uri, response_type, username, state } = req.query as any || {};
-  if (!username) {
-    return reply.status(400).send({ error: "Username query parameter is required for mock OAuth authorization" });
+  const { redirect_uri, username, state } = req.query as any || {};
+  if (!username || typeof username !== "string" || !/^[a-zA-Z0-9_.-]{1,64}$/.test(username.trim())) {
+    return reply.status(400).send({ error: "Valid username query parameter is required (1-64 alphanumeric, '.', '_', '-' characters)" });
   }
-  if (!redirect_uri) {
+  if (!redirect_uri || typeof redirect_uri !== "string") {
     return reply.status(400).send({ error: "redirect_uri is required" });
   }
-
-  const code = `auth_code_${Math.random().toString(36).substring(2, 9)}`;
-  authCodes.set(code, { username: username as string });
-
-  const targetUrl = new URL(redirect_uri as string);
-  targetUrl.searchParams.set("code", code);
-  if (state) {
-    targetUrl.searchParams.set("state", state as string);
+  if (!validateRedirectUri(redirect_uri)) {
+    return reply.status(400).send({ error: "Invalid or unauthorized redirect_uri" });
   }
 
-  console.log(`[OAuth] Authorized username '${username}' returning code '${code}'`);
+  pruneExpiredAuthCodes();
+  if (authCodes.size >= MAX_PENDING_AUTH_CODES) {
+    const oldestKey = authCodes.keys().next().value;
+    if (oldestKey) authCodes.delete(oldestKey);
+  }
+
+  const cleanUsername = username.trim();
+  const code = `auth_code_${crypto.randomBytes(24).toString("hex")}`;
+  authCodes.set(code, { username: cleanUsername, expiresAt: Date.now() + AUTH_CODE_TTL_MS });
+
+  const targetUrl = new URL(redirect_uri);
+  targetUrl.searchParams.set("code", code);
+  if (state && typeof state === "string") {
+    targetUrl.searchParams.set("state", state);
+  }
+
+  console.log(`[OAuth] Authorized username '${cleanUsername}'`);
   return reply.redirect(targetUrl.toString());
 });
 
 // Public OAuth 2.0 Token Exchange Endpoint
 app.post("/oauth/token", async (req: FastifyRequest, reply: FastifyReply) => {
-  const { code, grant_type } = req.body as any || {};
-  if (!code) {
+  const { code } = req.body as any || {};
+  if (!code || typeof code !== "string") {
     return reply.status(400).send({ error: "Authorization code is required" });
   }
 
   const session = authCodes.get(code);
-  if (!session) {
+  if (!session || session.expiresAt <= Date.now()) {
+    authCodes.delete(code);
     return reply.status(400).send({ error: "Invalid or expired authorization code" });
   }
   authCodes.delete(code);
@@ -362,7 +528,7 @@ app.post("/oauth/token", async (req: FastifyRequest, reply: FastifyReply) => {
     });
   } catch (err: any) {
     console.error("Token exchange database error:", err.message);
-    return reply.status(500).send({ error: err.message });
+    return reply.status(500).send({ error: "Authentication service error." });
   }
 });
 
@@ -374,7 +540,17 @@ app.get("/api/auth/me", { preHandler: [authMiddleware] }, async (req: FastifyReq
 // Admin Panel settings endpoints
 app.get("/api/admin/settings", { preHandler: [authMiddleware, requireRole(["admin"])] }, async (req: FastifyRequest, reply: FastifyReply) => {
   const settings = loadSettings();
-  return reply.send(settings);
+  return reply.send({
+    selectedModel: settings.selectedModel,
+    selectedProvider: settings.selectedProvider,
+    googleApiKey: maskApiKey(settings.googleApiKey),
+    anthropicApiKey: maskApiKey(settings.anthropicApiKey),
+    openaiApiKey: maskApiKey(settings.openaiApiKey),
+    ollamaIp: settings.ollamaIp,
+    hasGoogleApiKey: Boolean(settings.googleApiKey),
+    hasAnthropicApiKey: Boolean(settings.anthropicApiKey),
+    hasOpenaiApiKey: Boolean(settings.openaiApiKey)
+  });
 });
 
 app.post("/api/admin/settings", { preHandler: [authMiddleware, requireRole(["admin"])] }, async (req: FastifyRequest, reply: FastifyReply) => {
@@ -382,40 +558,57 @@ app.post("/api/admin/settings", { preHandler: [authMiddleware, requireRole(["adm
   if (!selectedModel || !selectedProvider) {
     return reply.status(400).send({ error: "selectedModel and selectedProvider are required" });
   }
+  const allowedProviders = new Set(["google", "anthropic", "openai", "ollama"]);
+  if (typeof selectedProvider !== "string" || !allowedProviders.has(selectedProvider.toLowerCase())) {
+    return reply.status(400).send({ error: "Invalid selectedProvider. Must be one of: google, anthropic, openai, ollama." });
+  }
+  if (ollamaIp !== undefined && ollamaIp !== "" && (typeof ollamaIp !== "string" || !validateOllamaUrl(ollamaIp))) {
+    return reply.status(400).send({ error: "Invalid ollamaIp URL. Must be a valid http(s) endpoint." });
+  }
 
   const settings = loadSettings();
-  settings.selectedModel = selectedModel;
-  settings.selectedProvider = selectedProvider;
-  settings.googleApiKey = googleApiKey !== undefined ? googleApiKey : settings.googleApiKey;
-  settings.anthropicApiKey = anthropicApiKey !== undefined ? anthropicApiKey : settings.anthropicApiKey;
-  settings.openaiApiKey = openaiApiKey !== undefined ? openaiApiKey : settings.openaiApiKey;
-  settings.ollamaIp = ollamaIp !== undefined ? ollamaIp : settings.ollamaIp;
+  settings.selectedModel = String(selectedModel).trim();
+  settings.selectedProvider = selectedProvider.toLowerCase();
+  if (typeof googleApiKey === "string" && !isMaskedApiKey(googleApiKey, settings.googleApiKey)) {
+    settings.googleApiKey = googleApiKey;
+  }
+  if (typeof anthropicApiKey === "string" && !isMaskedApiKey(anthropicApiKey, settings.anthropicApiKey)) {
+    settings.anthropicApiKey = anthropicApiKey;
+  }
+  if (typeof openaiApiKey === "string" && !isMaskedApiKey(openaiApiKey, settings.openaiApiKey)) {
+    settings.openaiApiKey = openaiApiKey;
+  }
+  if (typeof ollamaIp === "string" && ollamaIp.trim()) {
+    settings.ollamaIp = ollamaIp.trim();
+  }
   saveSettings(settings);
 
-  console.log(`[AdminSettings] Updated selected settings: model=${selectedModel}, provider=${selectedProvider}`);
+  console.log(`[AdminSettings] Updated selected settings: model=${settings.selectedModel}, provider=${settings.selectedProvider}`);
   return reply.send({ success: true, message: `System AI settings updated successfully.` });
 });
 
 // Proxy LLM requests for local/containerized runners to use the active model & provider settings
 app.post("/api/projects/:id/llm", async (req: FastifyRequest, reply: FastifyReply) => {
-  const authHeader = req.headers.authorization;
-  const internalSecret = process.env.ORCHESTRATOR_INTERNAL_SECRET || "valkyrie_internal_daemon_secret";
-  const internalKey = req.headers["x-valkyrie-qa-key"];
-
-  if (internalKey !== internalSecret) {
-    let authorized = false;
-    if (authHeader && authHeader.startsWith("Bearer ")) {
-      try {
-        jwt.verify(authHeader.substring(7), JWT_SECRET);
-        authorized = true;
-      } catch (e) { }
-    }
-    if (!authorized) {
-      return reply.status(401).send({ error: "Unauthorized: Missing authentication credentials for LLM proxy" });
-    }
+  const auth = authenticateDaemonOrUser(req);
+  if (!auth.authorized) {
+    return reply.status(401).send({ error: "Unauthorized: Missing authentication credentials for LLM proxy" });
   }
 
   const { id } = req.params as any;
+  if (!isValidProjectId(id)) {
+    return reply.status(400).send({ error: "Invalid project ID format." });
+  }
+
+  if (!auth.isDaemon && auth.user) {
+    if (auth.user.role === "viewer") {
+      return reply.status(403).send({ error: "Forbidden: Viewers cannot invoke LLM proxy." });
+    }
+    const project = await prisma.project.findUnique({ where: { id } });
+    if (!project || (auth.user.role !== "admin" && project.tenantId !== auth.user.tenantId)) {
+      return reply.status(404).send({ error: "Project not found." });
+    }
+  }
+
   const { systemPrompt, userPrompt, agentName } = req.body as any || {};
   if (!systemPrompt || !userPrompt) {
     return reply.status(400).send({ error: "systemPrompt and userPrompt are required." });
@@ -450,7 +643,7 @@ app.post("/api/projects/:id/llm", async (req: FastifyRequest, reply: FastifyRepl
     });
   } catch (err: any) {
     console.error("[LLM Proxy Error]:", err.message);
-    return reply.status(500).send({ error: err.message });
+    return reply.status(500).send({ error: "LLM proxy request failed." });
   }
 });
 
@@ -468,7 +661,8 @@ app.post("/api/admin/companies", { preHandler: [authMiddleware, requireRole(["ad
     console.log(`[AdminCompany] Created company: ${name} (${tenant.id})`);
     return reply.status(201).send(tenant);
   } catch (err: any) {
-    return reply.status(500).send({ error: err.message });
+    console.error("[AdminCompany] Error creating company:", err.message);
+    return reply.status(500).send({ error: "Failed to create company." });
   }
 });
 
@@ -480,7 +674,8 @@ app.get("/api/admin/companies", { preHandler: [authMiddleware, requireRole(["adm
     });
     return reply.send(tenants);
   } catch (err: any) {
-    return reply.status(500).send({ error: err.message });
+    console.error("[AdminCompany] Error fetching companies:", err.message);
+    return reply.status(500).send({ error: "Failed to fetch companies." });
   }
 });
 
@@ -495,7 +690,8 @@ app.get("/api/admin/companies/:id/projects", { preHandler: [authMiddleware, requ
     });
     return reply.send(projects);
   } catch (err: any) {
-    return reply.status(500).send({ error: err.message });
+    console.error("[AdminCompany] Error fetching company projects:", err.message);
+    return reply.status(500).send({ error: "Failed to fetch company projects." });
   }
 });
 
@@ -505,6 +701,12 @@ app.post("/api/admin/users", { preHandler: [authMiddleware, requireRole(["admin"
   if (!email || !role || !tenantId) {
     return reply.status(400).send({ error: "email, role, and tenantId are required." });
   }
+  if (typeof email !== "string" || !/^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(email)) {
+    return reply.status(400).send({ error: "Invalid email address format." });
+  }
+  if (typeof role !== "string" || !VALID_USER_ROLES.has(role)) {
+    return reply.status(400).send({ error: `Invalid role. Allowed roles: ${Array.from(VALID_USER_ROLES).join(", ")}.` });
+  }
   try {
     const tenant = await prisma.tenant.findUnique({ where: { id: tenantId } });
     if (!tenant) {
@@ -513,7 +715,7 @@ app.post("/api/admin/users", { preHandler: [authMiddleware, requireRole(["admin"
 
     const user = await prisma.user.create({
       data: {
-        id: email.split("@")[0] + "_" + Math.random().toString(36).substring(2, 5),
+        id: `${email.split("@")[0].replace(/[^a-zA-Z0-9_-]/g, "")}_${crypto.randomBytes(4).toString("hex")}`,
         email,
         name: name || null,
         role,
@@ -523,7 +725,8 @@ app.post("/api/admin/users", { preHandler: [authMiddleware, requireRole(["admin"
     console.log(`[AdminUser] Created user: ${email} with role: ${role} under company: ${tenantId}`);
     return reply.status(201).send(user);
   } catch (err: any) {
-    return reply.status(500).send({ error: err.message });
+    console.error("[AdminUser] Error creating user:", err.message);
+    return reply.status(500).send({ error: "Failed to create user." });
   }
 });
 
@@ -536,14 +739,25 @@ app.get("/api/admin/users", { preHandler: [authMiddleware, requireRole(["admin"]
     });
     return reply.send(users);
   } catch (err: any) {
-    return reply.status(500).send({ error: err.message });
+    console.error("[AdminUser] Error fetching users:", err.message);
+    return reply.status(500).send({ error: "Failed to fetch users." });
   }
 });
 
 // REST: Initialize and trigger agent swarm
-app.post("/api/projects/run", { preHandler: [authMiddleware, requireRole(["admin", "user"])] }, async (req: FastifyRequest, reply: FastifyReply) => {
+app.post("/api/projects/run", { preHandler: [authMiddleware, requireRole(["admin", "user", "developer"])] }, async (req: FastifyRequest, reply: FastifyReply) => {
   const { projectId, projectName, language, cloud, dbPlatform, description, vcsRepo, vcsAuthType, githubInstallationId, tenantId, projectScope } = req.body as any || {};
   const userSession = (req as any).user;
+
+  if (!isValidProjectId(projectId)) {
+    return reply.status(400).send({ error: "Invalid projectId format. Only alphanumeric, '_' and '-' characters are allowed." });
+  }
+  if (!projectName || typeof projectName !== "string" || !language || typeof language !== "string") {
+    return reply.status(400).send({ error: "projectName and language are required." });
+  }
+  if (githubInstallationId && !/^\d+$/.test(String(githubInstallationId))) {
+    return reply.status(400).send({ error: "Invalid githubInstallationId format. Must be numeric." });
+  }
 
   try {
     const finalTenantId = (userSession.role === "admin" && tenantId) ? tenantId : userSession.tenantId;
@@ -552,20 +766,20 @@ app.post("/api/projects/run", { preHandler: [authMiddleware, requireRole(["admin
     const project = await prisma.project.create({
       data: {
         id: projectId,
-        name: projectName,
+        name: projectName.trim(),
         description,
         programmingLanguage: language,
-        deployTarget: cloud,
+        deployTarget: cloud || "aws",
         projectScope: projectScope || "medium",
         tenantId: finalTenantId,
         vcsRepoUrl: vcsRepo,
         vcsAuthType: vcsAuthType || "personal_access_token",
-        githubInstallationId: githubInstallationId || null
+        githubInstallationId: githubInstallationId ? String(githubInstallationId) : null
       }
     });
 
     // 2. Initialize Agent Run in DB
-    const agentRun = await prisma.agentRun.create({
+    await prisma.agentRun.create({
       data: {
         id: projectId, // Bind same ID for ease
         projectId,
@@ -583,12 +797,12 @@ app.post("/api/projects/run", { preHandler: [authMiddleware, requireRole(["admin
     });
 
     // 3. Trigger execution asynchronously
-    runAgentPipeline(projectId, projectName, language, cloud, description, vcsRepo, true, dbPlatform || "none");
+    runAgentPipeline(projectId, projectName.trim(), language, cloud || "aws", description || "", vcsRepo, true, dbPlatform || "none");
 
     return reply.status(201).send({ status: "STARTED", projectId: project.id });
   } catch (err: any) {
     console.error("Error creating project run:", err);
-    return reply.status(500).send({ error: err.message });
+    return reply.status(500).send({ error: "Failed to create project run." });
   }
 });
 
@@ -711,11 +925,14 @@ async function callGeminiWithRetry(
 
       if (provider === "google") {
         const googleKey = settings.googleApiKey || apiKey || process.env.GEMINI_API_KEY || process.env.GOOGLE_API_KEY || "";
-        const url = `https://generativelanguage.googleapis.com/v1beta/models/${activeModel}:generateContent?key=${googleKey}`;
+        const url = `https://generativelanguage.googleapis.com/v1beta/models/${encodeURIComponent(activeModel)}:generateContent`;
         const maxTokens = attempt > 0 ? 128000 : 65536;
         const response = await fetch(url, {
           method: "POST",
-          headers: { "Content-Type": "application/json" },
+          headers: {
+            "Content-Type": "application/json",
+            "x-goog-api-key": googleKey
+          },
           body: JSON.stringify({
             contents: [{ role: "user", parts: [{ text: userPrompt }] }],
             systemInstruction: { parts: [{ text: activeSystemPrompt }] },
@@ -838,7 +1055,10 @@ async function callGeminiWithRetry(
 
       } else if (provider === "ollama") {
         const ollamaBaseUrl = settings.ollamaIp || "http://localhost:11434";
-        const url = `${ollamaBaseUrl}/api/chat`;
+        if (!validateOllamaUrl(ollamaBaseUrl)) {
+          throw new Error("Invalid or disallowed Ollama endpoint URL.");
+        }
+        const url = `${ollamaBaseUrl.replace(/\/+$/, "")}/api/chat`;
         const tokenLimit = attempt > 0 ? 32768 : 16384;
         const response = await fetch(url, {
           method: "POST",
@@ -1684,7 +1904,11 @@ Do NOT leave the response empty. Output clean code structured with path header:
         if (cleanModuleCode.startsWith("```")) {
           cleanModuleCode = cleanModuleCode.replace(/^```[a-zA-Z0-9_-]*\n?/, "").replace(/\n?```$/, "").trim();
         }
-        const moduleFilePath = path.join(projectDirPath, fileObj.path);
+        const moduleFilePath = resolveSafePath(projectDirPath, fileObj.path);
+        if (!moduleFilePath) {
+          console.warn(`[ValkyrieParser] Rejected unsafe module path '${fileObj.path}'`);
+          continue;
+        }
         if (fs.existsSync(moduleFilePath) && fs.statSync(moduleFilePath).isDirectory()) {
           console.warn(`[ValkyrieParser] Target module path '${moduleFilePath}' is a directory from a previous run. Removing directory to write file...`);
           try { fs.rmSync(moduleFilePath, { recursive: true, force: true }); } catch (e) { }
@@ -1692,7 +1916,6 @@ Do NOT leave the response empty. Output clean code structured with path header:
         fs.mkdirSync(path.dirname(moduleFilePath), { recursive: true });
         fs.writeFileSync(moduleFilePath, cleanModuleCode + "\n");
         codeText += `\n\n## ${fileObj.path}\n${cleanModuleCode}`;
-        writeProjectFiles(projectId, language, fileCode, false);
       }
       writeDocFile(projectId, "manifest.json", JSON.stringify({ files: targetFileList }, null, 2));
     }
@@ -1850,19 +2073,23 @@ async function fallbackPipeline(projectId: string, language: string, addLog: any
 
 // Helper function to write documentation files directly to docs/ folder
 function writeDocFile(projectId: string, filename: string, content: string) {
-  if (!content || content.trim() === "") return;
-  const dirPath = path.join(__dirname, `../../../generated/${projectId}/docs`);
-  fs.mkdirSync(dirPath, { recursive: true });
-  fs.writeFileSync(path.join(dirPath, filename), content.trim() + "\n");
+  if (!content || content.trim() === "" || !isValidProjectId(projectId)) return;
+  const dirPath = path.resolve(__dirname, `../../../generated/${projectId}/docs`);
+  const targetPath = resolveSafePath(dirPath, filename);
+  if (!targetPath) return;
+  fs.mkdirSync(path.dirname(targetPath), { recursive: true });
+  fs.writeFileSync(targetPath, content.trim() + "\n");
   console.log(`[ValkyrieDoc] Saved doc: docs/${filename}`);
 }
 
 // Helper function to write schema/db files directly to data/ folder
 function writeDataFile(projectId: string, filename: string, content: string) {
-  if (!content || content.trim() === "") return;
-  const dirPath = path.join(__dirname, `../../../generated/${projectId}/data`);
-  fs.mkdirSync(dirPath, { recursive: true });
-  fs.writeFileSync(path.join(dirPath, filename), content.trim() + "\n");
+  if (!content || content.trim() === "" || !isValidProjectId(projectId)) return;
+  const dirPath = path.resolve(__dirname, `../../../generated/${projectId}/data`);
+  const targetPath = resolveSafePath(dirPath, filename);
+  if (!targetPath) return;
+  fs.mkdirSync(path.dirname(targetPath), { recursive: true });
+  fs.writeFileSync(targetPath, content.trim() + "\n");
   console.log(`[ValkyrieData] Saved database artifact: data/${filename}`);
 }
 
@@ -1999,9 +2226,11 @@ export function extractJsonBlock(str: string): string {
 
 // Helper to validate if a matched header path represents a valid file structure
 export function isValidFilePath(filePath: string): boolean {
-  if (!filePath) return false;
+  if (!filePath || typeof filePath !== "string") return false;
+  if (filePath.includes("\0")) return false;
   const clean = filePath.trim().replace(/^[`'"]+|[`'"]+$/g, "").replace(/[:]$/, "");
   if (!clean || clean.startsWith("#") || clean.startsWith("-") || clean.includes("..")) return false;
+  if (clean.startsWith("/") || clean.startsWith("\\") || /^[a-zA-Z]:/.test(clean) || path.isAbsolute(clean)) return false;
   if (clean.includes(" ") || clean.includes("=") || clean.includes("*") || clean.includes("<") || clean.includes(">") || clean.includes("://")) return false;
   if (clean.toLowerCase().startsWith("http:") || clean.toLowerCase().startsWith("https:") || clean.toLowerCase().startsWith("github.com")) return false;
 
@@ -2095,7 +2324,11 @@ export function validateAndRepairCode(code: string, filename: string): string {
 
 // Write generated files to storage
 function writeProjectFiles(projectId: string, language: string, content: string, allowFallback = true) {
-  const dirPath = path.join(__dirname, `../../../generated/${projectId}`);
+  if (!isValidProjectId(projectId)) {
+    console.warn(`[ValkyrieParser] Rejected invalid projectId '${projectId}'`);
+    return;
+  }
+  const dirPath = path.resolve(__dirname, `../../../generated/${projectId}`);
   fs.mkdirSync(dirPath, { recursive: true });
 
   const lines = content.split(/\r?\n/);
@@ -2111,12 +2344,18 @@ function writeProjectFiles(projectId: string, language: string, content: string,
     fileContent = validateAndRepairCode(fileContent, currentFile);
 
     if (fileContent.length > 0) {
-      const filePath = path.join(dirPath, currentFile);
+      const filePath = resolveSafePath(dirPath, currentFile);
+      if (!filePath) {
+        console.warn(`[ValkyrieParser] Rejected unsafe target path: ${currentFile}`);
+        currentFile = null;
+        currentFileLines = [];
+        return;
+      }
       const parentDir = path.dirname(filePath);
 
       // Ensure no parent directory segment is an existing file (remove file if conflict exists)
       let checkDir = parentDir;
-      while (checkDir && checkDir !== dirPath && checkDir.startsWith(dirPath)) {
+      while (checkDir && checkDir !== dirPath && checkDir.startsWith(dirPath + path.sep)) {
         if (fs.existsSync(checkDir)) {
           const stat = fs.statSync(checkDir);
           if (!stat.isDirectory()) {
@@ -2237,12 +2476,42 @@ function writeProjectFiles(projectId: string, language: string, content: string,
 // SSE Streaming Endpoint
 app.get("/api/projects/:id/stream", { preHandler: [authMiddleware] }, async (req: FastifyRequest, reply: FastifyReply) => {
   const projectId = (req.params as any).id;
+  const user = (req as any).user;
+
+  if (!isValidProjectId(projectId)) {
+    return reply.status(400).send({ error: "Invalid project ID format." });
+  }
+
+  let run: any = null;
+  try {
+    run = await prisma.agentRun.findUnique({
+      where: { id: projectId },
+      include: { project: true }
+    });
+  } catch (err: any) {
+    console.error("[SSE] Error fetching run:", err.message);
+    return reply.status(500).send({ error: "Failed to initialize stream." });
+  }
+
+  if (!run || (user.role !== "admin" && run.project.tenantId !== user.tenantId)) {
+    return reply.status(404).send({ error: "Agent run not found." });
+  }
+
+  const reqOrigin = req.headers.origin;
+  const corsOrigin = Array.isArray(allowedOrigins)
+    ? (reqOrigin && allowedOrigins.includes(reqOrigin) ? reqOrigin : allowedOrigins[0] || "")
+    : (reqOrigin || "*");
 
   reply.raw.setHeader("Content-Type", "text/event-stream");
   reply.raw.setHeader("Cache-Control", "no-cache, no-transform");
   reply.raw.setHeader("Connection", "keep-alive");
   reply.raw.setHeader("X-Accel-Buffering", "no");
-  reply.raw.setHeader("Access-Control-Allow-Origin", "*");
+  if (corsOrigin) {
+    reply.raw.setHeader("Access-Control-Allow-Origin", corsOrigin);
+    if (corsOrigin !== "*") {
+      reply.raw.setHeader("Vary", "Origin");
+    }
+  }
 
   // Add client connection
   if (!sseClients.has(projectId)) {
@@ -2252,26 +2521,30 @@ app.get("/api/projects/:id/stream", { preHandler: [authMiddleware] }, async (req
 
   // Send initial data state
   try {
-    const run = await prisma.agentRun.findUnique({
-      where: { id: projectId },
-      include: { project: true }
-    });
-    if (run) {
-      reply.raw.write(`data: ${JSON.stringify({
-        projectId,
-        projectName: run.project.name,
-        language: run.project.programmingLanguage,
-        cloud: run.project.deployTarget,
-        projectScope: run.project.projectScope || "medium",
-        milestones: [],
-        logs: JSON.parse(run.logs as string)
-      })}\n\n`);
-    }
-  } catch (e) { }
+    let parsedLogs = [];
+    try {
+      parsedLogs = JSON.parse((run.logs as string) || "[]");
+    } catch { }
+    reply.raw.write(`data: ${JSON.stringify({
+      projectId,
+      projectName: run.project.name,
+      language: run.project.programmingLanguage,
+      cloud: run.project.deployTarget,
+      projectScope: run.project.projectScope || "medium",
+      milestones: [],
+      logs: parsedLogs
+    })}\n\n`);
+  } catch { }
 
   req.raw.on("close", () => {
-    const clients = sseClients.get(projectId) || [];
-    sseClients.set(projectId, clients.filter(c => c !== reply.raw));
+    const clients = sseClients.get(projectId);
+    if (!clients) return;
+    const remaining = clients.filter(c => c !== reply.raw);
+    if (remaining.length === 0) {
+      sseClients.delete(projectId);
+    } else {
+      sseClients.set(projectId, remaining);
+    }
   });
 });
 
@@ -2334,7 +2607,8 @@ app.get("/api/projects/:id/run", { preHandler: [authMiddleware] }, async (req: F
       logs: parsedLogs
     });
   } catch (err: any) {
-    return reply.status(500).send({ error: err.message });
+    console.error("[GetRun] Error fetching agent run:", err.message);
+    return reply.status(500).send({ error: "Failed to fetch agent run." });
   }
 });
 
@@ -2344,7 +2618,7 @@ app.get("/api/projects/:id/file", { preHandler: [authMiddleware] }, async (req: 
   const filePath = (req.query as any).path;
   const user = (req as any).user;
 
-  if (!/^[a-zA-Z0-9_-]+$/.test(projectId)) {
+  if (!isValidProjectId(projectId)) {
     return reply.status(400).send({ error: "Invalid project ID format." });
   }
   if (!filePath || typeof filePath !== "string") {
@@ -2361,10 +2635,10 @@ app.get("/api/projects/:id/file", { preHandler: [authMiddleware] }, async (req: 
     }
 
     const basePath = path.resolve(__dirname, "../../../generated", projectId);
-    const targetPath = path.resolve(basePath, filePath);
+    const targetPath = resolveSafePath(basePath, filePath);
 
-    // Prevent path traversal attacks
-    if (!targetPath.startsWith(basePath)) {
+    // Prevent path traversal attacks (including sibling prefix bypasses)
+    if (!targetPath) {
       return reply.status(403).send({ error: "Access denied." });
     }
 
@@ -2384,7 +2658,8 @@ app.get("/api/projects/:id/file", { preHandler: [authMiddleware] }, async (req: 
       size: stat.size
     });
   } catch (err: any) {
-    return reply.status(500).send({ error: err.message });
+    console.error("[GetFile] Error reading file:", err.message);
+    return reply.status(500).send({ error: "Failed to read file." });
   }
 });
 
@@ -2404,36 +2679,32 @@ app.get("/api/projects", { preHandler: [authMiddleware] }, async (req: FastifyRe
     });
     return reply.send(projects);
   } catch (err: any) {
-    return reply.status(500).send({ error: err.message });
+    console.error("[GetProjects] Error fetching projects:", err.message);
+    return reply.status(500).send({ error: "Failed to fetch projects." });
   }
 });
 
 // REST: Query pending projects in QA_LOOP for QA Runner daemon
 app.get("/api/projects/pending-qa", async (req: FastifyRequest, reply: FastifyReply) => {
-  const authHeader = req.headers.authorization;
-  const internalSecret = process.env.ORCHESTRATOR_INTERNAL_SECRET || "valkyrie_internal_daemon_secret";
-  const internalKey = req.headers["x-valkyrie-qa-key"];
-
-  if (internalKey !== internalSecret) {
-    let authorized = false;
-    if (authHeader && authHeader.startsWith("Bearer ")) {
-      try {
-        jwt.verify(authHeader.substring(7), JWT_SECRET);
-        authorized = true;
-      } catch (e) { }
-    }
-    if (!authorized) {
-      return reply.status(401).send({ error: "Unauthorized: Missing daemon security token" });
-    }
+  const auth = authenticateDaemonOrUser(req);
+  if (!auth.authorized) {
+    return reply.status(401).send({ error: "Unauthorized: Missing daemon security token" });
   }
 
   try {
+    const whereClause: any = { status: "QA_LOOP" };
+    if (!auth.isDaemon && auth.user && auth.user.role !== "admin") {
+      whereClause.project = { tenantId: auth.user.tenantId };
+    }
+
     const runs = await prisma.agentRun.findMany({
-      where: {
-        status: "QA_LOOP"
-      },
-      include: {
-        project: true
+      where: whereClause,
+      select: {
+        projectId: true,
+        status: true,
+        project: {
+          select: { name: true }
+        }
       }
     });
 
@@ -2445,15 +2716,16 @@ app.get("/api/projects/pending-qa", async (req: FastifyRequest, reply: FastifyRe
 
     return reply.send(pending);
   } catch (err: any) {
-    return reply.status(500).send({ error: err.message });
+    console.error("[PendingQA] Error querying pending runs:", err.message);
+    return reply.status(500).send({ error: "Failed to query pending QA runs." });
   }
 });
 
 // REST: Delete a project and its workspace
-app.delete("/api/projects/:id", { preHandler: [authMiddleware, requireRole(["admin", "user"])] }, async (req: FastifyRequest, reply: FastifyReply) => {
+app.delete("/api/projects/:id", { preHandler: [authMiddleware, requireRole(["admin", "user", "developer"])] }, async (req: FastifyRequest, reply: FastifyReply) => {
   const projectId = (req.params as any).id;
   const user = (req as any).user;
-  if (!/^[a-zA-Z0-9_-]+$/.test(projectId)) {
+  if (!isValidProjectId(projectId)) {
     return reply.status(400).send({ error: "Invalid project ID format." });
   }
 
@@ -2467,31 +2739,35 @@ app.delete("/api/projects/:id", { preHandler: [authMiddleware, requireRole(["adm
       where: { id: projectId }
     });
 
+    cancelledRuns.delete(projectId);
+    qaFixAttemptHistory.delete(projectId);
+
     const basePath = path.resolve(__dirname, "../../../generated");
-    const dirPath = path.resolve(basePath, projectId);
-    if (dirPath.startsWith(basePath) && fs.existsSync(dirPath)) {
+    const dirPath = resolveSafePath(basePath, projectId);
+    if (dirPath && fs.existsSync(dirPath)) {
       fs.rmSync(dirPath, { recursive: true, force: true });
     }
 
     const sandboxBasePath = path.resolve(__dirname, "../../qa-runner/sandbox");
-    const sandboxPath = path.resolve(sandboxBasePath, projectId);
-    if (sandboxPath.startsWith(sandboxBasePath) && fs.existsSync(sandboxPath)) {
+    const sandboxPath = resolveSafePath(sandboxBasePath, projectId);
+    if (sandboxPath && fs.existsSync(sandboxPath)) {
       fs.rmSync(sandboxPath, { recursive: true, force: true });
     }
 
     return reply.send({ success: true, message: "Project deleted successfully." });
   } catch (err: any) {
-    return reply.status(500).send({ error: err.message });
+    console.error("[DeleteProject] Error deleting project:", err.message);
+    return reply.status(500).send({ error: "Failed to delete project." });
   }
 });
 
 // REST: Restart active agent pipeline swarm
-app.post("/api/projects/:id/restart", { preHandler: [authMiddleware, requireRole(["admin", "user"])] }, async (req: FastifyRequest, reply: FastifyReply) => {
+app.post("/api/projects/:id/restart", { preHandler: [authMiddleware, requireRole(["admin", "user", "developer"])] }, async (req: FastifyRequest, reply: FastifyReply) => {
   const projectId = (req.params as any).id;
   const user = (req as any).user;
   const useCache = (req.body as any)?.useCache !== false;
 
-  if (!/^[a-zA-Z0-9_-]+$/.test(projectId)) {
+  if (!isValidProjectId(projectId)) {
     return reply.status(400).send({ error: "Invalid project ID format." });
   }
 
@@ -2503,6 +2779,9 @@ app.post("/api/projects/:id/restart", { preHandler: [authMiddleware, requireRole
     if (!project || (user.role !== "admin" && project.tenantId !== user.tenantId)) {
       return reply.status(404).send({ error: "Project not found." });
     }
+
+    cancelledRuns.delete(projectId);
+    qaFixAttemptHistory.delete(projectId);
 
     await prisma.agentRun.updateMany({
       where: { projectId },
@@ -2532,16 +2811,17 @@ app.post("/api/projects/:id/restart", { preHandler: [authMiddleware, requireRole
 
     return reply.send({ success: true, message: "Pipeline restarted successfully." });
   } catch (err: any) {
-    return reply.status(500).send({ error: err.message });
+    console.error("[RestartProject] Error restarting pipeline:", err.message);
+    return reply.status(500).send({ error: "Failed to restart pipeline." });
   }
 });
 
 // REST: Cancel active agent pipeline swarm
-app.post("/api/projects/:id/cancel", { preHandler: [authMiddleware, requireRole(["admin", "user"])] }, async (req: FastifyRequest, reply: FastifyReply) => {
+app.post("/api/projects/:id/cancel", { preHandler: [authMiddleware, requireRole(["admin", "user", "developer"])] }, async (req: FastifyRequest, reply: FastifyReply) => {
   const projectId = (req.params as any).id;
   const user = (req as any).user;
 
-  if (!/^[a-zA-Z0-9_-]+$/.test(projectId)) {
+  if (!isValidProjectId(projectId)) {
     return reply.status(400).send({ error: "Invalid project ID format." });
   }
 
@@ -2560,17 +2840,18 @@ app.post("/api/projects/:id/cancel", { preHandler: [authMiddleware, requireRole(
 
     return reply.send({ success: true, message: "Pipeline cancellation signal sent." });
   } catch (err: any) {
-    return reply.status(500).send({ error: err.message });
+    console.error("[CancelProject] Error cancelling pipeline:", err.message);
+    return reply.status(500).send({ error: "Failed to cancel pipeline." });
   }
 });
 
 // REST: Approve planning specifications and trigger Developer Agent code synthesis
-app.post("/api/projects/:id/approve", { preHandler: [authMiddleware, requireRole(["admin", "user"])] }, async (req: FastifyRequest, reply: FastifyReply) => {
+app.post("/api/projects/:id/approve", { preHandler: [authMiddleware, requireRole(["admin", "user", "developer"])] }, async (req: FastifyRequest, reply: FastifyReply) => {
   const projectId = (req.params as any).id;
   const user = (req as any).user;
   const useCache = (req.body as any)?.useCache !== false;
 
-  if (!/^[a-zA-Z0-9_-]+$/.test(projectId)) {
+  if (!isValidProjectId(projectId)) {
     return reply.status(400).send({ error: "Invalid project ID format." });
   }
 
@@ -2594,7 +2875,8 @@ app.post("/api/projects/:id/approve", { preHandler: [authMiddleware, requireRole
 
     return reply.send({ success: true, message: "Planning specifications approved. Developer Agent code synthesis initiated." });
   } catch (err: any) {
-    return reply.status(500).send({ error: err.message });
+    console.error("[ApproveProject] Error approving pipeline:", err.message);
+    return reply.status(500).send({ error: "Failed to approve pipeline." });
   }
 });
 
@@ -2645,30 +2927,20 @@ function verifyProjectCompleteness(projectId: string, manifest: Array<{ path: st
 // REST: Get files for local QA runner CLI or authorized user
 app.get("/api/projects/:id/files", async (req: FastifyRequest, reply: FastifyReply) => {
   const projectId = (req.params as any).id;
-  const authHeader = req.headers.authorization;
-  const internalSecret = process.env.ORCHESTRATOR_INTERNAL_SECRET || "valkyrie_internal_daemon_secret";
-  const internalKey = req.headers["x-valkyrie-qa-key"];
-  let user: any = null;
-
-  if (internalKey !== internalSecret) {
-    if (authHeader && authHeader.startsWith("Bearer ")) {
-      try {
-        user = jwt.verify(authHeader.substring(7), JWT_SECRET) as any;
-      } catch (e) { }
-    }
-    if (!user) {
-      return reply.status(401).send({ error: "Unauthorized: Missing authentication token" });
-    }
+  const auth = authenticateDaemonOrUser(req);
+  if (!auth.authorized) {
+    return reply.status(401).send({ error: "Unauthorized: Missing authentication token" });
   }
+  const user = auth.user;
 
-  if (!/^[a-zA-Z0-9_-]+$/.test(projectId)) {
+  if (!isValidProjectId(projectId)) {
     return reply.status(400).send({ error: "Invalid project ID format." });
   }
 
   const basePath = path.resolve(__dirname, "../../../generated");
-  const dirPath = path.resolve(basePath, projectId);
+  const dirPath = resolveSafePath(basePath, projectId);
 
-  if (!dirPath.startsWith(basePath)) {
+  if (!dirPath) {
     return reply.status(400).send({ error: "Access denied: Invalid path traversal attempt." });
   }
 
@@ -2686,30 +2958,20 @@ app.get("/api/projects/:id/files", async (req: FastifyRequest, reply: FastifyRep
     return reply.send({ files: filesContent });
   } catch (err: any) {
     console.error("[GetFiles] Error listing project files:", err);
-    return reply.status(500).send({ error: err.message });
+    return reply.status(500).send({ error: "Failed to list project files." });
   }
 });
 
 // REST: Get project run status
 app.get("/api/projects/:id/status", async (req: FastifyRequest, reply: FastifyReply) => {
   const projectId = (req.params as any).id;
-  const authHeader = req.headers.authorization;
-  const internalSecret = process.env.ORCHESTRATOR_INTERNAL_SECRET || "valkyrie_internal_daemon_secret";
-  const internalKey = req.headers["x-valkyrie-qa-key"];
-  let user: any = null;
-
-  if (internalKey !== internalSecret) {
-    if (authHeader && authHeader.startsWith("Bearer ")) {
-      try {
-        user = jwt.verify(authHeader.substring(7), JWT_SECRET) as any;
-      } catch (e) { }
-    }
-    if (!user) {
-      return reply.status(401).send({ error: "Unauthorized: Missing authentication token" });
-    }
+  const auth = authenticateDaemonOrUser(req);
+  if (!auth.authorized) {
+    return reply.status(401).send({ error: "Unauthorized: Missing authentication token" });
   }
+  const user = auth.user;
 
-  if (!/^[a-zA-Z0-9_-]+$/.test(projectId)) {
+  if (!isValidProjectId(projectId)) {
     return reply.status(400).send({ error: "Invalid project ID format." });
   }
 
@@ -2725,7 +2987,8 @@ app.get("/api/projects/:id/status", async (req: FastifyRequest, reply: FastifyRe
 
     return reply.send({ status: run.status });
   } catch (err: any) {
-    return reply.status(500).send({ error: err.message });
+    console.error("[GetStatus] Error fetching run status:", err.message);
+    return reply.status(500).send({ error: "Failed to fetch run status." });
   }
 });
 
@@ -2872,25 +3135,24 @@ async function runDeveloperFix(projectId: string, errors: string[], logs: string
 
 // REST: Submit QA report
 app.post("/api/projects/:id/qa-report", async (req: FastifyRequest, reply: FastifyReply) => {
-  const authHeader = req.headers.authorization;
-  const internalSecret = process.env.ORCHESTRATOR_INTERNAL_SECRET || "valkyrie_internal_daemon_secret";
-  const internalKey = req.headers["x-valkyrie-qa-key"];
-
-  if (internalKey !== internalSecret) {
-    let authorized = false;
-    if (authHeader && authHeader.startsWith("Bearer ")) {
-      try {
-        jwt.verify(authHeader.substring(7), JWT_SECRET);
-        authorized = true;
-      } catch (e) { }
-    }
-    if (!authorized) {
-      return reply.status(401).send({ error: "Unauthorized: Missing authentication credentials for QA report" });
-    }
+  const auth = authenticateDaemonOrUser(req);
+  if (!auth.authorized) {
+    return reply.status(401).send({ error: "Unauthorized: Missing authentication credentials for QA report" });
   }
 
   const projectId = (req.params as any).id;
-  const { passed, logs, errors } = req.body as any || {};
+  if (!isValidProjectId(projectId)) {
+    return reply.status(400).send({ error: "Invalid project ID format." });
+  }
+
+  if (!auth.isDaemon && auth.user?.role === "viewer") {
+    return reply.status(403).send({ error: "Forbidden: Viewers cannot submit QA reports." });
+  }
+
+  const body = req.body as any || {};
+  const passed = Boolean(body.passed);
+  const logs: string[] = Array.isArray(body.logs) ? body.logs.map(String) : [];
+  const errors: string[] = Array.isArray(body.errors) ? body.errors.map(String) : [];
 
   try {
     const run = await prisma.agentRun.findUnique({
@@ -2898,11 +3160,14 @@ app.post("/api/projects/:id/qa-report", async (req: FastifyRequest, reply: Fasti
       include: { project: true }
     });
 
-    if (!run) {
+    if (!run || (!auth.isDaemon && auth.user && auth.user.role !== "admin" && run.project.tenantId !== auth.user.tenantId)) {
       return reply.status(404).send({ error: "Agent run not found." });
     }
 
-    const currentLogs = JSON.parse(run.logs as string);
+    let currentLogs: any[] = [];
+    try {
+      currentLogs = JSON.parse((run.logs as string) || "[]");
+    } catch { }
     const updatedLogs = [
       ...currentLogs,
       {
@@ -3057,6 +3322,7 @@ Output files structured with path headers:
           status: "ACTIVE"
         }
       });
+      qaFixAttemptHistory.delete(projectId);
     }
 
     // Notify clients of log updates
@@ -3081,7 +3347,7 @@ Output files structured with path headers:
   } catch (err: any) {
     console.error("[ValkyrieQA] Error handling QA report:", err.message);
     if (!reply.sent) {
-      return reply.status(500).send({ error: err.message });
+      return reply.status(500).send({ error: "Failed to process QA report." });
     }
   }
 });
@@ -3152,6 +3418,10 @@ async function traceLlmCall(
 
 // Helper to exchange GitHub App installation id for an installation access token (IAT)
 async function getGitHubAppToken(installationId: string): Promise<string> {
+  if (!/^\d+$/.test(String(installationId))) {
+    console.warn("[GitHubApp] Invalid installationId format. Rejecting token exchange.");
+    return "";
+  }
   const appId = process.env.GITHUB_APP_ID;
   const privateKey = process.env.GITHUB_APP_PRIVATE_KEY;
 
@@ -3171,12 +3441,13 @@ async function getGitHubAppToken(installationId: string): Promise<string> {
 
     const appJwt = jwt.sign(payload, privateKey, { algorithm: "RS256" });
 
-    const response = await fetch(`https://api.github.com/app/installations/${installationId}/access_tokens`, {
+    const response = await fetch(`https://api.github.com/app/installations/${encodeURIComponent(installationId)}/access_tokens`, {
       method: "POST",
       headers: {
         "Authorization": `Bearer ${appJwt}`,
         "Accept": "application/vnd.github+json"
-      }
+      },
+      signal: AbortSignal.timeout(15000)
     });
 
     if (response.ok) {
@@ -3214,8 +3485,11 @@ async function createGithubIssue(projectId: string, title: string, body: string)
       return { success: false, message: "GitHub token missing." };
     }
 
-    // Extract owner and repo from vcsRepoUrl (e.g., https://github.com/owner/repo or owner/repo)
-    let repoPath = project.vcsRepoUrl.replace("https://github.com/", "").replace(/\.git$/, "");
+    // Extract and strictly validate owner/repo from vcsRepoUrl
+    const repoPath = extractGithubRepoPath(project.vcsRepoUrl);
+    if (!repoPath) {
+      return { success: false, message: "Invalid GitHub repository URL format." };
+    }
 
     // Check if duplicate issue exists
     try {
@@ -3225,7 +3499,8 @@ async function createGithubIssue(projectId: string, title: string, body: string)
           "Accept": "application/vnd.github+json",
           "Authorization": `Bearer ${token}`,
           "X-GitHub-Api-Version": "2022-11-28"
-        }
+        },
+        signal: AbortSignal.timeout(15000)
       });
       if (listResponse.ok) {
         const openIssues = await listResponse.json() as any[];
@@ -3249,6 +3524,7 @@ async function createGithubIssue(projectId: string, title: string, body: string)
         "Authorization": `Bearer ${token}`,
         "X-GitHub-Api-Version": "2022-11-28"
       },
+      signal: AbortSignal.timeout(15000),
       body: JSON.stringify({
         title,
         body
@@ -3296,7 +3572,13 @@ async function updateGithubIssue(
       return { success: false, message: "GitHub token missing." };
     }
 
-    let repoPath = project.vcsRepoUrl.replace("https://github.com/", "").replace(/\.git$/, "");
+    const repoPath = extractGithubRepoPath(project.vcsRepoUrl);
+    if (!repoPath) {
+      return { success: false, message: "Invalid GitHub repository URL format." };
+    }
+    if (!Number.isInteger(issueNumber) || issueNumber <= 0) {
+      return { success: false, message: "Invalid GitHub issue number." };
+    }
 
     // Fetch the issue details to verify if it is currently open
     try {
@@ -3306,7 +3588,8 @@ async function updateGithubIssue(
           "Accept": "application/vnd.github+json",
           "Authorization": `Bearer ${token}`,
           "X-GitHub-Api-Version": "2022-11-28"
-        }
+        },
+        signal: AbortSignal.timeout(15000)
       });
       if (getResponse.ok) {
         const issueData = await getResponse.json() as any;
@@ -3327,6 +3610,7 @@ async function updateGithubIssue(
         "Authorization": `Bearer ${token}`,
         "X-GitHub-Api-Version": "2022-11-28"
       },
+      signal: AbortSignal.timeout(15000),
       body: JSON.stringify({ body: comment })
     });
 
@@ -3344,6 +3628,7 @@ async function updateGithubIssue(
           "Authorization": `Bearer ${token}`,
           "X-GitHub-Api-Version": "2022-11-28"
         },
+        signal: AbortSignal.timeout(15000),
         body: JSON.stringify({ state })
       });
 
@@ -3361,10 +3646,13 @@ async function updateGithubIssue(
 
 // Git Init, Commit & Remote GitHub push executor
 async function pushToGithub(projectId: string, repoUrl: string) {
+  if (!isValidProjectId(projectId)) {
+    return { success: false, message: "Invalid project ID format." };
+  }
   const basePath = path.resolve(__dirname, "../../../generated");
-  const dirPath = path.resolve(basePath, projectId);
+  const dirPath = resolveSafePath(basePath, projectId);
 
-  if (!dirPath.startsWith(basePath)) {
+  if (!dirPath) {
     return { success: false, message: "Invalid project path traversal attempt." };
   }
 
@@ -3409,19 +3697,25 @@ async function pushToGithub(projectId: string, repoUrl: string) {
     }
 
     if (token && repoUrl) {
-      let repoPath = repoUrl.replace("https://", "").replace("http://", "");
+      let repoPath = repoUrl.replace(/^https?:\/\//, "");
       if (repoPath.includes("@")) {
         repoPath = repoPath.substring(repoPath.indexOf("@") + 1);
       }
 
-      const remoteUrl = `https://oauth2:${token}@${repoPath}`;
+      // Store credential-free remote URL in .git/config and pass auth transiently via HTTP header
+      const sanitizedRemoteUrl = `https://${repoPath}`;
+      const basicAuth = Buffer.from(`x-access-token:${token}`).toString("base64");
       try {
         await execFileAsync("git", ["remote", "remove", "origin"], { cwd: dirPath });
       } catch (e) { }
 
-      await execFileAsync("git", ["remote", "add", "origin", remoteUrl], { cwd: dirPath });
+      await execFileAsync("git", ["remote", "add", "origin", sanitizedRemoteUrl], { cwd: dirPath });
       await execFileAsync("git", ["branch", "-M", "main"], { cwd: dirPath });
-      await execFileAsync("git", ["push", "-u", "origin", "main", "--force"], { cwd: dirPath });
+      await execFileAsync(
+        "git",
+        ["-c", `http.extraHeader=Authorization: Basic ${basicAuth}`, "push", "-u", "origin", "main", "--force"],
+        { cwd: dirPath }
+      );
 
       let commitHash = "";
       try {
@@ -3441,7 +3735,9 @@ async function pushToGithub(projectId: string, repoUrl: string) {
     }
     return { success: true, message: "Locally initialized git repository and committed code successfully." };
   } catch (err: any) {
-    const sanitizedMsg = (err.message || "").replace(/https:\/\/oauth2:[^@]+@/g, "https://oauth2:***@");
+    const sanitizedMsg = (err.message || "")
+      .replace(/https:\/\/[^@\s]+@/g, "https://***@")
+      .replace(/Authorization:\s*Basic\s+[A-Za-z0-9+/=]+/gi, "Authorization: Basic ***");
     console.error("Git integration error:", sanitizedMsg);
     return { success: false, message: `VCS commit error: ${sanitizedMsg}` };
   }
@@ -3499,7 +3795,8 @@ app.get("/api/admin/stats", { preHandler: [authMiddleware, requireRole(["admin"]
       }))
     });
   } catch (err: any) {
-    return reply.status(500).send({ error: err.message });
+    console.error("[AdminStats] Error aggregating stats:", err.message);
+    return reply.status(500).send({ error: "Failed to compute admin statistics." });
   }
 });
 
