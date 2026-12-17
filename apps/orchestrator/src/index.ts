@@ -32,6 +32,7 @@ import {
 } from "./codegen/contracts";
 import {
   selectModelForTier,
+  resolveFailoverChain,
   type ModelTier
 } from "./codegen/llmClient";
 import {
@@ -42,6 +43,35 @@ import {
 } from "./codegen/sandboxTools";
 import { runToolUsingAgentLoop } from "./codegen/agentLoop";
 import { createZipBuffer, crc32 } from "./codegen/zipBuilder";
+import {
+  encryptSecret,
+  decryptSecret,
+  isEncryptedSecret,
+  hashPassword,
+  verifyPassword,
+  parseCookieHeader,
+  buildSessionCookie,
+  buildClearSessionCookie
+} from "./platform/securityVault";
+import {
+  computeUnifiedDiff,
+  recordFileChange,
+  loadFileHistory
+} from "./platform/diffTracker";
+import {
+  saveCheckpoint,
+  loadCheckpoint,
+  checkBudgetGuard,
+  buildVerificationScorecard,
+  type PipelineCheckpoint,
+  type VerificationScorecard
+} from "./platform/checkpointStore";
+import {
+  importExistingRepository,
+  isValidImportRepoUrl,
+  indexWorkspaceSignatures
+} from "./platform/repoImporter";
+import { createOrUpdatePullRequest } from "./platform/githubPr";
 
 export {
   isValidProjectId,
@@ -54,10 +84,24 @@ export {
   buildDependencyContext,
   extractPublicSignatures,
   selectModelForTier,
+  resolveFailoverChain,
   runStaticSecurityScan,
   applySurgicalEdit,
   createZipBuffer,
-  crc32
+  crc32,
+  encryptSecret,
+  decryptSecret,
+  hashPassword,
+  verifyPassword,
+  parseCookieHeader,
+  computeUnifiedDiff,
+  recordFileChange,
+  loadFileHistory,
+  saveCheckpoint,
+  loadCheckpoint,
+  checkBudgetGuard,
+  buildVerificationScorecard,
+  isValidImportRepoUrl
 };
 
 const execFileAsync = promisify(execFile);
@@ -258,6 +302,8 @@ interface SystemSettings {
   anthropicApiKey: string;
   openaiApiKey: string;
   ollamaIp: string;
+  fallbackProviders: string[];
+  defaultRunBudgetUsd: number;
 }
 
 export function normalizeModelName(provider: string, model: string): string {
@@ -304,13 +350,27 @@ function loadSettings(): SystemSettings {
       }
       const data = fs.readFileSync(SETTINGS_FILE, "utf-8");
       const parsed = JSON.parse(data);
+      const safeDecrypt = (val: unknown): string => {
+        if (typeof val !== "string" || !val) return "";
+        try {
+          return decryptSecret(val);
+        } catch {
+          return "";
+        }
+      };
       const settings: SystemSettings = {
         selectedModel: parsed.selectedModel || "claude-sonnet-5",
         selectedProvider: parsed.selectedProvider || "anthropic",
-        googleApiKey: process.env.GEMINI_API_KEY || parsed.googleApiKey || "",
-        anthropicApiKey: process.env.ANTHROPIC_API_KEY || parsed.anthropicApiKey || "",
-        openaiApiKey: process.env.OPENAI_API_KEY || parsed.openaiApiKey || "",
-        ollamaIp: parsed.ollamaIp || defaultOllamaHost
+        googleApiKey: process.env.GEMINI_API_KEY || safeDecrypt(parsed.googleApiKey),
+        anthropicApiKey: process.env.ANTHROPIC_API_KEY || safeDecrypt(parsed.anthropicApiKey),
+        openaiApiKey: process.env.OPENAI_API_KEY || safeDecrypt(parsed.openaiApiKey),
+        ollamaIp: parsed.ollamaIp || defaultOllamaHost,
+        fallbackProviders: Array.isArray(parsed.fallbackProviders)
+          ? parsed.fallbackProviders.filter((p: unknown) => typeof p === "string")
+          : ["google", "openai", "anthropic"],
+        defaultRunBudgetUsd: typeof parsed.defaultRunBudgetUsd === "number" && parsed.defaultRunBudgetUsd >= 0
+          ? parsed.defaultRunBudgetUsd
+          : 5.0
       };
       settings.selectedModel = normalizeModelName(settings.selectedProvider, settings.selectedModel);
       cachedSettings = { mtimeMs, settings };
@@ -326,7 +386,9 @@ function loadSettings(): SystemSettings {
     googleApiKey: process.env.GEMINI_API_KEY || "",
     anthropicApiKey: process.env.ANTHROPIC_API_KEY || "",
     openaiApiKey: process.env.OPENAI_API_KEY || "",
-    ollamaIp: defaultOllamaHost
+    ollamaIp: defaultOllamaHost,
+    fallbackProviders: ["google", "openai", "anthropic"],
+    defaultRunBudgetUsd: 5.0
   };
   fallbackSettings.selectedModel = normalizeModelName(fallbackSettings.selectedProvider, fallbackSettings.selectedModel);
   return fallbackSettings;
@@ -334,7 +396,13 @@ function loadSettings(): SystemSettings {
 
 function saveSettings(settings: SystemSettings) {
   try {
-    fs.writeFileSync(SETTINGS_FILE, JSON.stringify(settings, null, 2), { encoding: "utf-8", mode: 0o600 });
+    const encryptedPayload = {
+      ...settings,
+      googleApiKey: settings.googleApiKey ? encryptSecret(settings.googleApiKey) : "",
+      anthropicApiKey: settings.anthropicApiKey ? encryptSecret(settings.anthropicApiKey) : "",
+      openaiApiKey: settings.openaiApiKey ? encryptSecret(settings.openaiApiKey) : ""
+    };
+    fs.writeFileSync(SETTINGS_FILE, JSON.stringify(encryptedPayload, null, 2), { encoding: "utf-8", mode: 0o600 });
     cachedSettings = null;
   } catch (e) {
     console.error("Failed to save settings:", e);
@@ -431,13 +499,16 @@ export function calculateLlmCost(promptTokens: number, completionTokens: number)
   return { inputCost, outputCost, totalCost, inputRate, outputRate };
 }
 
-// Authentication and role authorization middlewares
+// Authentication and role authorization middlewares (supports Bearer header, HttpOnly session cookie, or SSE query token)
 export async function authMiddleware(req: FastifyRequest, reply: FastifyReply) {
   const authHeader = req.headers.authorization;
   const queryToken = (req.query as any)?.token;
+  const cookies = parseCookieHeader(req.headers.cookie);
   let token = "";
   if (authHeader && authHeader.startsWith("Bearer ")) {
     token = authHeader.substring(7);
+  } else if (cookies.valkyrie_session) {
+    token = cookies.valkyrie_session;
   } else if (queryToken) {
     token = queryToken as string;
   }
@@ -620,6 +691,7 @@ app.post("/oauth/token", { preHandler: [authRateLimiter.preHandler] }, async (re
     );
 
     console.log(`[OAuth] Issued access token for '${username}' (role: ${user.role})`);
+    reply.header("Set-Cookie", buildSessionCookie(token, 86400));
     return reply.send({
       access_token: token,
       token_type: "Bearer",
@@ -631,6 +703,65 @@ app.post("/oauth/token", { preHandler: [authRateLimiter.preHandler] }, async (re
   }
 });
 
+// Password-based Login (scrypt-verified credentials + HttpOnly SameSite=Lax cookie)
+app.post("/api/auth/login", { preHandler: [authRateLimiter.preHandler] }, async (req: FastifyRequest, reply: FastifyReply) => {
+  const { email, password } = (req.body as any) || {};
+  if (!email || typeof email !== "string" || !password || typeof password !== "string") {
+    return reply.status(400).send({ error: "Email/username and password are required." });
+  }
+  const normalized = email.trim().toLowerCase();
+  const lookupEmail = normalized.includes("@") ? normalized : `${normalized}@valkyrie.app`;
+
+  try {
+    const user = await prisma.user.findUnique({ where: { email: lookupEmail } });
+    if (!user || !user.passwordHash || !verifyPassword(password, user.passwordHash)) {
+      return reply.status(401).send({ error: "Invalid email or password." });
+    }
+    const username = user.email.split("@")[0];
+    const token = jwt.sign(
+      { id: user.id, username, role: user.role, tenantId: user.tenantId || "acme-corp" },
+      JWT_SECRET,
+      { expiresIn: "24h" }
+    );
+    reply.header("Set-Cookie", buildSessionCookie(token, 86400));
+    return reply.send({
+      access_token: token,
+      token_type: "Bearer",
+      expires_in: 86400,
+      user: { id: user.id, email: user.email, username, role: user.role, tenantId: user.tenantId }
+    });
+  } catch (err: any) {
+    console.error("[AuthLogin] Database error:", err.message);
+    return reply.status(500).send({ error: "Authentication service error." });
+  }
+});
+
+// Authenticated user password setup / rotation
+app.post("/api/auth/set-password", { preHandler: [authMiddleware, authRateLimiter.preHandler] }, async (req: FastifyRequest, reply: FastifyReply) => {
+  const sessionUser = (req as any).user;
+  const { newPassword } = (req.body as any) || {};
+  if (!newPassword || typeof newPassword !== "string" || newPassword.length < 8) {
+    return reply.status(400).send({ error: "Password must be at least 8 characters long." });
+  }
+  try {
+    const hashed = hashPassword(newPassword);
+    await prisma.user.update({
+      where: { id: sessionUser.id },
+      data: { passwordHash: hashed }
+    });
+    return reply.send({ success: true, message: "Password updated successfully." });
+  } catch (err: any) {
+    console.error("[AuthSetPassword] Error:", err.message);
+    return reply.status(500).send({ error: "Failed to update password." });
+  }
+});
+
+// Clear HttpOnly session cookie
+app.post("/api/auth/logout", async (_req: FastifyRequest, reply: FastifyReply) => {
+  reply.header("Set-Cookie", buildClearSessionCookie());
+  return reply.send({ success: true });
+});
+
 // Profile Endpoint (requires token verification)
 app.get("/api/auth/me", { preHandler: [authMiddleware] }, async (req: FastifyRequest, reply: FastifyReply) => {
   return reply.send({ user: (req as any).user });
@@ -639,6 +770,14 @@ app.get("/api/auth/me", { preHandler: [authMiddleware] }, async (req: FastifyReq
 // Admin Panel settings endpoints
 app.get("/api/admin/settings", { preHandler: [authMiddleware, requireRole(["admin"])] }, async (req: FastifyRequest, reply: FastifyReply) => {
   const settings = loadSettings();
+  let keysEncrypted = true;
+  try {
+    if (fs.existsSync(SETTINGS_FILE)) {
+      const raw = JSON.parse(fs.readFileSync(SETTINGS_FILE, "utf-8"));
+      const storedKeys = [raw.googleApiKey, raw.anthropicApiKey, raw.openaiApiKey].filter((k: unknown) => typeof k === "string" && k.length > 0);
+      keysEncrypted = storedKeys.length === 0 || storedKeys.every((k: string) => isEncryptedSecret(k));
+    }
+  } catch { }
   return reply.send({
     selectedModel: settings.selectedModel,
     selectedProvider: settings.selectedProvider,
@@ -646,6 +785,9 @@ app.get("/api/admin/settings", { preHandler: [authMiddleware, requireRole(["admi
     anthropicApiKey: maskApiKey(settings.anthropicApiKey),
     openaiApiKey: maskApiKey(settings.openaiApiKey),
     ollamaIp: settings.ollamaIp,
+    fallbackProviders: settings.fallbackProviders,
+    defaultRunBudgetUsd: settings.defaultRunBudgetUsd,
+    keysEncrypted,
     hasGoogleApiKey: Boolean(settings.googleApiKey),
     hasAnthropicApiKey: Boolean(settings.anthropicApiKey),
     hasOpenaiApiKey: Boolean(settings.openaiApiKey)
@@ -653,7 +795,7 @@ app.get("/api/admin/settings", { preHandler: [authMiddleware, requireRole(["admi
 });
 
 app.post("/api/admin/settings", { preHandler: [authMiddleware, requireRole(["admin"])] }, async (req: FastifyRequest, reply: FastifyReply) => {
-  const { selectedModel, selectedProvider, googleApiKey, anthropicApiKey, openaiApiKey, ollamaIp } = req.body as any || {};
+  const { selectedModel, selectedProvider, googleApiKey, anthropicApiKey, openaiApiKey, ollamaIp, fallbackProviders, defaultRunBudgetUsd } = req.body as any || {};
   if (!selectedModel || !selectedProvider) {
     return reply.status(400).send({ error: "selectedModel and selectedProvider are required" });
   }
@@ -680,10 +822,22 @@ app.post("/api/admin/settings", { preHandler: [authMiddleware, requireRole(["adm
   if (typeof ollamaIp === "string" && ollamaIp.trim()) {
     settings.ollamaIp = ollamaIp.trim();
   }
+  if (Array.isArray(fallbackProviders)) {
+    settings.fallbackProviders = fallbackProviders
+      .map((p: unknown) => String(p || "").toLowerCase().trim())
+      .filter((p: string) => allowedProviders.has(p));
+  }
+  if (defaultRunBudgetUsd !== undefined && defaultRunBudgetUsd !== "") {
+    const parsedBudget = Number(defaultRunBudgetUsd);
+    if (!Number.isFinite(parsedBudget) || parsedBudget < 0 || parsedBudget > 10000) {
+      return reply.status(400).send({ error: "defaultRunBudgetUsd must be between 0 and 10000." });
+    }
+    settings.defaultRunBudgetUsd = Number(parsedBudget.toFixed(2));
+  }
   saveSettings(settings);
 
-  console.log(`[AdminSettings] Updated selected settings: model=${settings.selectedModel}, provider=${settings.selectedProvider}`);
-  return reply.send({ success: true, message: `System AI settings updated successfully.` });
+  console.log(`[AdminSettings] Updated selected settings: model=${settings.selectedModel}, provider=${settings.selectedProvider}, failover=[${settings.fallbackProviders.join(",")}]`);
+  return reply.send({ success: true, message: `System AI settings updated and encrypted successfully.` });
 });
 
 // Proxy LLM requests for local/containerized runners to use the active model & provider settings
@@ -778,6 +932,30 @@ app.get("/api/admin/companies", { preHandler: [authMiddleware, requireRole(["adm
   }
 });
 
+// REST: Admin - Update Company Monthly Budget Cap (USD)
+app.patch("/api/admin/companies/:id/budget", { preHandler: [authMiddleware, requireRole(["admin"])] }, async (req: FastifyRequest, reply: FastifyReply) => {
+  const companyId = (req.params as any).id;
+  const { monthlyBudgetUsd } = (req.body as any) || {};
+  const parsedBudget = monthlyBudgetUsd === null || monthlyBudgetUsd === "" ? null : Number(monthlyBudgetUsd);
+  if (parsedBudget !== null && (!Number.isFinite(parsedBudget) || parsedBudget < 0 || parsedBudget > 100000)) {
+    return reply.status(400).send({ error: "monthlyBudgetUsd must be null or a number between 0 and 100000." });
+  }
+  try {
+    const existing = await prisma.tenant.findUnique({ where: { id: companyId } });
+    if (!existing) {
+      return reply.status(404).send({ error: "Company not found." });
+    }
+    const updated = await prisma.tenant.update({
+      where: { id: companyId },
+      data: { monthlyBudgetUsd: parsedBudget }
+    });
+    return reply.send(updated);
+  } catch (err: any) {
+    console.error("[AdminCompany] Error updating company budget:", err.message);
+    return reply.status(500).send({ error: "Failed to update company budget." });
+  }
+});
+
 // REST: Admin - Get projects by Company ID
 app.get("/api/admin/companies/:id/projects", { preHandler: [authMiddleware, requireRole(["admin"])] }, async (req: FastifyRequest, reply: FastifyReply) => {
   const companyId = (req.params as any).id;
@@ -805,7 +983,7 @@ app.get("/api/admin/companies/:id/projects", { preHandler: [authMiddleware, requ
 
 // REST: Admin - Create User
 app.post("/api/admin/users", { preHandler: [authMiddleware, requireRole(["admin"])] }, async (req: FastifyRequest, reply: FastifyReply) => {
-  const { email, name, role, tenantId } = req.body as any || {};
+  const { email, name, role, tenantId, password } = req.body as any || {};
   if (!email || !role || !tenantId) {
     return reply.status(400).send({ error: "email, role, and tenantId are required." });
   }
@@ -814,6 +992,9 @@ app.post("/api/admin/users", { preHandler: [authMiddleware, requireRole(["admin"
   }
   if (typeof role !== "string" || !VALID_USER_ROLES.has(role)) {
     return reply.status(400).send({ error: `Invalid role. Allowed roles: ${Array.from(VALID_USER_ROLES).join(", ")}.` });
+  }
+  if (password !== undefined && password !== "" && (typeof password !== "string" || password.length < 8)) {
+    return reply.status(400).send({ error: "Optional password must be at least 8 characters long." });
   }
   try {
     const tenant = await prisma.tenant.findUnique({ where: { id: tenantId } });
@@ -826,6 +1007,7 @@ app.post("/api/admin/users", { preHandler: [authMiddleware, requireRole(["admin"
         id: `${email.split("@")[0].replace(/[^a-zA-Z0-9_-]/g, "")}_${crypto.randomBytes(4).toString("hex")}`,
         email,
         name: name || null,
+        passwordHash: password ? hashPassword(password) : null,
         role,
         tenantId
       }
@@ -915,9 +1097,23 @@ app.delete("/api/admin/users/:id", { preHandler: [authMiddleware, requireRole(["
   }
 });
 
-// REST: Initialize and trigger agent swarm
+// REST: Initialize and trigger agent swarm (supports greenfield creation & brownfield existing Git repo import)
 app.post("/api/projects/run", { preHandler: [authMiddleware, requireRole(["admin", "user", "developer"]), pipelineRateLimiter.preHandler] }, async (req: FastifyRequest, reply: FastifyReply) => {
-  const { projectId, projectName, language, cloud, dbPlatform, description, vcsRepo, vcsAuthType, githubInstallationId, tenantId, projectScope } = req.body as any || {};
+  const {
+    projectId,
+    projectName,
+    language,
+    cloud,
+    dbPlatform,
+    description,
+    vcsRepo,
+    importRepoUrl,
+    vcsAuthType,
+    githubInstallationId,
+    tenantId,
+    projectScope,
+    budgetUsd
+  } = req.body as any || {};
   const userSession = (req as any).user;
 
   if (!isValidProjectId(projectId)) {
@@ -929,21 +1125,82 @@ app.post("/api/projects/run", { preHandler: [authMiddleware, requireRole(["admin
   if (githubInstallationId && !/^\d+$/.test(String(githubInstallationId))) {
     return reply.status(400).send({ error: "Invalid githubInstallationId format. Must be numeric." });
   }
+  if (importRepoUrl && !isValidImportRepoUrl(String(importRepoUrl))) {
+    return reply.status(400).send({ error: "Invalid importRepoUrl. Only HTTPS Git repository URLs are permitted." });
+  }
+
+  const parsedBudget =
+    budgetUsd !== undefined && budgetUsd !== "" && budgetUsd !== null
+      ? Number(budgetUsd)
+      : loadSettings().defaultRunBudgetUsd;
+  if (parsedBudget !== null && (!Number.isFinite(parsedBudget) || parsedBudget < 0 || parsedBudget > 10000)) {
+    return reply.status(400).send({ error: "budgetUsd must be a non-negative number up to 10000." });
+  }
 
   try {
     const finalTenantId = (userSession.role === "admin" && tenantId) ? tenantId : userSession.tenantId;
+    const effectiveVcsRepo = (vcsRepo && String(vcsRepo).trim()) || (importRepoUrl ? String(importRepoUrl).trim() : null);
+
+    // Optional Brownfield Repository Import before creating run
+    let finalLanguage = language;
+    let finalDescription = description || "";
+    let initialStatus = "PLANNING";
+    let initialLogs: Array<{ timestamp: string; agent: string; message: string; type: string }> = [
+      {
+        timestamp: new Date().toLocaleTimeString(),
+        agent: "System",
+        message: `Starting swarm pipeline for ${projectName} in ${language} target...`,
+        type: "info"
+      }
+    ];
+    let initialScorecardJson: string | null = null;
+
+    if (importRepoUrl && String(importRepoUrl).trim()) {
+      const targetDir = path.resolve(__dirname, "../../../generated", projectId);
+      let cloneToken = process.env.GITHUB_TOKEN || "";
+      if (vcsAuthType === "github_app" && githubInstallationId) {
+        try {
+          cloneToken = await getGitHubAppToken(String(githubInstallationId));
+        } catch { }
+      }
+      const imported = await importExistingRepository({
+        repoUrl: String(importRepoUrl).trim(),
+        targetDir,
+        token: cloneToken || undefined
+      });
+      if (!imported.success) {
+        return reply.status(400).send({ error: imported.message });
+      }
+      finalLanguage = imported.detectedLanguage || language;
+      finalDescription = finalDescription
+        ? `${finalDescription}\n\n[Imported Existing Repository: ${String(importRepoUrl).trim()} — ${imported.fileCount} files indexed in docs/imported_context.md]`
+        : `Imported existing repository ${String(importRepoUrl).trim()} (${imported.fileCount} files indexed in docs/imported_context.md). Ready for targeted surgical iterations.`;
+
+      const initialScorecard = buildVerificationScorecard(targetDir);
+      initialScorecardJson = JSON.stringify(initialScorecard);
+      initialStatus = "ACTIVE";
+      initialLogs = [
+        {
+          timestamp: new Date().toLocaleTimeString(),
+          agent: "Repo Importer",
+          message: `${imported.message} Static OWASP scan: ${initialScorecard.security.highCount} high, ${initialScorecard.security.mediumCount} medium finding(s). Ready for Follow-Up Iterations or PR creation.`,
+          type: "success"
+        }
+      ];
+    }
 
     // 1. Create project in DB
     const project = await prisma.project.create({
       data: {
         id: projectId,
         name: projectName.trim(),
-        description,
-        programmingLanguage: language,
+        description: finalDescription,
+        programmingLanguage: finalLanguage,
         deployTarget: cloud || "aws",
         projectScope: projectScope || "medium",
+        budgetUsd: parsedBudget,
         tenantId: finalTenantId,
-        vcsRepoUrl: vcsRepo,
+        vcsRepoUrl: effectiveVcsRepo,
         vcsAuthType: vcsAuthType || "personal_access_token",
         githubInstallationId: githubInstallationId ? String(githubInstallationId) : null
       }
@@ -954,23 +1211,19 @@ app.post("/api/projects/run", { preHandler: [authMiddleware, requireRole(["admin
       data: {
         id: projectId, // Bind same ID for ease
         projectId,
-        status: "PLANNING",
-        logs: JSON.stringify([
-          {
-            timestamp: new Date().toLocaleTimeString(),
-            agent: "System",
-            message: `Starting swarm pipeline for ${projectName} in ${language} target...`,
-            type: "info"
-          }
-        ]),
-        costInfo: JSON.stringify({ promptTokens: 0, completionTokens: 0, costUSD: 0 })
+        status: initialStatus,
+        logs: JSON.stringify(initialLogs),
+        costInfo: JSON.stringify({ promptTokens: 0, completionTokens: 0, costUSD: 0 }),
+        verificationReport: initialScorecardJson
       }
     });
 
-    // 3. Trigger execution asynchronously
-    runAgentPipeline(projectId, projectName.trim(), language, cloud || "aws", description || "", vcsRepo, true, dbPlatform || "none");
+    // 3. For greenfield projects, trigger planning & synthesis pipeline asynchronously
+    if (initialStatus === "PLANNING") {
+      runAgentPipeline(projectId, projectName.trim(), finalLanguage, cloud || "aws", finalDescription, effectiveVcsRepo || undefined, true, dbPlatform || "none");
+    }
 
-    return reply.status(201).send({ status: "STARTED", projectId: project.id });
+    return reply.status(201).send({ status: initialStatus === "ACTIVE" ? "IMPORTED" : "STARTED", projectId: project.id });
   } catch (err: any) {
     console.error("Error creating project run:", err);
     return reply.status(500).send({ error: "Failed to create project run." });
@@ -2113,10 +2366,48 @@ async function runDeveloperSynthesis(projectId: string, useCache: boolean = true
       specUi ? `UI/UX Spec:\n${specUi}` : ""
     ].filter(Boolean).join("\n\n");
 
-    // Phase 2: Topological wave-ordered parallel synthesis with cross-file dependency context
+    // Phase 2: Topological wave-ordered parallel synthesis with cross-file dependency context & checkpointing
     const waves = buildTopologicalWaves(contract.files);
     const generatedFiles = new Map<string, string>();
     const WAVE_CONCURRENCY = 3;
+    const completedWaveIndices: number[] = [];
+
+    // Helper to evaluate run + tenant monthly USD budget caps before expensive wave/turn work
+    const enforceProjectBudget = async () => {
+      const latestRun = await prisma.agentRun.findUnique({ where: { id: projectId }, include: { project: { include: { tenant: true } } } });
+      let currentRunCost = 0;
+      try {
+        currentRunCost = Number(JSON.parse((latestRun?.costInfo as string) || "{}").costUSD) || 0;
+      } catch { }
+      const tenantId = latestRun?.project?.tenantId;
+      let tenantMonthlySpend = currentRunCost;
+      const tenantBudget = latestRun?.project?.tenant?.monthlyBudgetUsd ?? null;
+      if (tenantId && tenantBudget && tenantBudget > 0) {
+        const monthStart = new Date();
+        monthStart.setDate(1);
+        monthStart.setHours(0, 0, 0, 0);
+        const tenantRuns = await prisma.agentRun.findMany({
+          where: { project: { tenantId }, createdAt: { gte: monthStart } },
+          select: { costInfo: true }
+        });
+        tenantMonthlySpend = tenantRuns.reduce((sum, r) => {
+          try {
+            return sum + (Number(JSON.parse((r.costInfo as string) || "{}").costUSD) || 0);
+          } catch {
+            return sum;
+          }
+        }, 0);
+      }
+      const guard = checkBudgetGuard({
+        currentRunCostUsd: currentRunCost,
+        runBudgetUsd: latestRun?.project?.budgetUsd ?? settings.defaultRunBudgetUsd,
+        tenantMonthlySpendUsd: tenantMonthlySpend,
+        tenantMonthlyBudgetUsd: tenantBudget
+      });
+      if (!guard.allowed) {
+        throw new Error(`BUDGET_EXCEEDED:${guard.reason || "Budget limit reached."}`);
+      }
+    };
 
     await addLog(
       "Developer Agent",
@@ -2126,6 +2417,7 @@ async function runDeveloperSynthesis(projectId: string, useCache: boolean = true
 
     for (let waveIdx = 0; waveIdx < waves.length; waveIdx++) {
       if (cancelledRuns.has(projectId)) throw new Error("SWARM_CANCELLED");
+      await enforceProjectBudget();
       const wave = waves[waveIdx];
       await addLog(
         "Developer Agent",
@@ -2222,6 +2514,20 @@ CRITICAL REQUIREMENTS:
           })
         );
       }
+      completedWaveIndices.push(waveIdx);
+      const cp: PipelineCheckpoint = {
+        phase: "GENERATING",
+        completedWaves: [...completedWaveIndices],
+        completedFiles: Array.from(generatedFiles.keys()),
+        language,
+        cloud: run.project.deployTarget || "aws",
+        updatedAt: new Date().toISOString()
+      };
+      saveCheckpoint(projectDirPath, cp);
+      await prisma.agentRun.updateMany({
+        where: { projectId },
+        data: { checkpointJson: JSON.stringify(cp) }
+      }).catch(() => {});
     }
 
     writeDocFile(projectId, "manifest.json", JSON.stringify({ files: contract.files }, null, 2));
@@ -2268,7 +2574,8 @@ CRITICAL REQUIREMENTS:
           googleApiKey: settings.googleApiKey,
           anthropicApiKey: settings.anthropicApiKey,
           openaiApiKey: settings.openaiApiKey,
-          ollamaIp: settings.ollamaIp
+          ollamaIp: settings.ollamaIp,
+          fallbackProviders: settings.fallbackProviders
         },
         temperature: secPersona.temperature,
         maxTurns: 6,
@@ -2304,6 +2611,16 @@ CRITICAL REQUIREMENTS:
       const buildNote = buildCheck.skipped ? "local compiler deferred to QA Runner" : "local build & lint passed";
       await addLog("Security Architect", `Static OWASP security scan passed (0 findings; ${buildNote}).`, "success");
     }
+
+    // Persist structured verification scorecard after security audit & local build check
+    const postAuditScorecard = buildVerificationScorecard(projectDirPath, {
+      buildStatus: buildCheck.skipped ? "pending" : (buildCheck.passed ? "pass" : "fail"),
+      buildSummary: buildCheck.skipped ? "Deferred to containerized QA Runner" : (buildCheck.passed ? "Local build passed" : "Local build reported errors")
+    });
+    await prisma.agentRun.updateMany({
+      where: { projectId },
+      data: { verificationReport: JSON.stringify(postAuditScorecard) }
+    }).catch(() => {});
 
     // Synthesize default MIT License
     const mitLicenseContent = `MIT License
@@ -2376,12 +2693,21 @@ MANDATORY DOCUMENTATION REQUIREMENTS FOR README.md:
     const localCommitResult = await pushToGithub(projectId, "");
     await addLog("Developer Agent", `${localCommitResult.message} Remote push deferred until QA verification succeeds.`, localCommitResult.success ? "info" : "warning");
 
-    // Trigger QA runner daemon
+    // Trigger QA runner daemon & persist QA_LOOP checkpoint
     currentPhaseStatus = "QA_LOOP";
+    const qaCheckpoint: PipelineCheckpoint = {
+      phase: "QA_LOOP",
+      completedWaves: [...completedWaveIndices],
+      completedFiles: Array.from(generatedFiles.keys()),
+      language,
+      cloud: run.project.deployTarget || "aws",
+      updatedAt: new Date().toISOString()
+    };
+    saveCheckpoint(projectDirPath, qaCheckpoint);
     await addLog("QA Engineer (Runner)", "Verified scaffold & security audit complete. Awaiting QA runner test suite execution...", "info");
     await prisma.agentRun.updateMany({
       where: { projectId },
-      data: { status: "QA_LOOP" }
+      data: { status: "QA_LOOP", checkpointJson: JSON.stringify(qaCheckpoint) }
     });
     notifyClients(projectId, { projectId, status: "QA_LOOP" });
 
@@ -2394,6 +2720,16 @@ MANDATORY DOCUMENTATION REQUIREMENTS FOR README.md:
         data: { status: "CANCELLED" }
       });
       notifyClients(projectId, { projectId, status: "CANCELLED" });
+      return;
+    }
+    if (typeof err.message === "string" && err.message.startsWith("BUDGET_EXCEEDED:")) {
+      const reason = err.message.slice("BUDGET_EXCEEDED:".length);
+      await addLog("Budget Guard", `Pipeline paused: ${reason} Increase budget cap and click Resume to continue from last checkpoint.`, "warning");
+      await prisma.agentRun.updateMany({
+        where: { projectId },
+        data: { status: "BUDGET_EXCEEDED" }
+      });
+      notifyClients(projectId, { projectId, status: "BUDGET_EXCEEDED" });
       return;
     }
     await addLog("System", `[FATAL] Code synthesis failed: ${err.message}`, "error");
@@ -2906,7 +3242,7 @@ app.get("/api/projects/:id/run", { preHandler: [authMiddleware] }, async (req: F
         try {
           const items = fs.readdirSync(dir);
           for (const item of items) {
-            if (item === "node_modules" || item === ".git" || item === ".next") continue;
+            if (item === "node_modules" || item === ".git" || item === ".next" || item === ".valkyrie") continue;
             const fullPath = path.join(dir, item);
             const relPath = base ? `${base}/${item}` : item;
             const stat = fs.lstatSync(fullPath);
@@ -2966,6 +3302,17 @@ app.get("/api/projects/:id/run", { preHandler: [authMiddleware] }, async (req: F
       }
     } catch { }
 
+    let verificationReport: VerificationScorecard | null = null;
+    if (run.verificationReport) {
+      try {
+        verificationReport = JSON.parse(run.verificationReport);
+      } catch { }
+    } else if (fs.existsSync(projectDirPath) && fileList.length > 0) {
+      verificationReport = buildVerificationScorecard(projectDirPath);
+    }
+
+    const checkpoint = loadCheckpoint(projectDirPath, run.checkpointJson);
+
     return reply.send({
       projectId,
       projectName: run.project.name,
@@ -2974,10 +3321,14 @@ app.get("/api/projects/:id/run", { preHandler: [authMiddleware] }, async (req: F
       cloud: run.project.deployTarget,
       projectScope: run.project.projectScope || "medium",
       vcsRepoUrl: run.project.vcsRepoUrl || null,
+      prUrl: run.project.prUrl || null,
+      budgetUsd: run.project.budgetUsd ?? null,
       createdAt: run.project.createdAt,
       status: run.status,
       costInfo: parsedCostInfo,
       contract: contractSummary,
+      verificationReport,
+      checkpoint,
       files: fileList,
       logs: parsedLogs
     });
@@ -3042,6 +3393,388 @@ app.get("/api/projects/:id/file", { preHandler: [authMiddleware] }, async (req: 
   }
 });
 
+// REST: Edit / save a workspace file inline (for editable specs before approval or manual code tweaks)
+app.put("/api/projects/:id/file", { preHandler: [authMiddleware, requireRole(["admin", "user", "developer"])] }, async (req: FastifyRequest, reply: FastifyReply) => {
+  const projectId = (req.params as any).id;
+  const user = (req as any).user;
+  const { path: filePath, content } = (req.body as any) || {};
+
+  if (!isValidProjectId(projectId)) {
+    return reply.status(400).send({ error: "Invalid project ID format." });
+  }
+  if (!filePath || typeof filePath !== "string" || !isValidFilePath(filePath) || isGitInternalPath(filePath) || filePath.startsWith(".valkyrie/")) {
+    return reply.status(400).send({ error: "Invalid or forbidden file path." });
+  }
+  if (typeof content !== "string" || Buffer.byteLength(content, "utf-8") > 512 * 1024) {
+    return reply.status(400).send({ error: "File content must be a string under 512 KB." });
+  }
+
+  try {
+    const project = await prisma.project.findUnique({ where: { id: projectId } });
+    if (!project || (user.role !== "admin" && project.tenantId !== user.tenantId)) {
+      return reply.status(404).send({ error: "Project not found." });
+    }
+
+    const basePath = path.resolve(__dirname, "../../../generated", projectId);
+    const targetPath = resolveSafePathNoSymlink(basePath, filePath);
+    if (!targetPath) {
+      return reply.status(403).send({ error: "Access denied." });
+    }
+
+    const before = fs.existsSync(targetPath) ? fs.readFileSync(targetPath, "utf-8") : "";
+    fs.mkdirSync(path.dirname(targetPath), { recursive: true });
+    fs.writeFileSync(targetPath, content, "utf-8");
+
+    const diffRecord = recordFileChange(basePath, {
+      filePath,
+      agent: `User (${user.username || user.id})`,
+      before,
+      after: content,
+      reason: "Inline workspace edit"
+    });
+
+    // Refresh static security scorecard on save
+    const refreshedCard = buildVerificationScorecard(basePath);
+    await prisma.agentRun.updateMany({
+      where: { projectId },
+      data: { verificationReport: JSON.stringify(refreshedCard) }
+    }).catch(() => {});
+
+    return reply.send({
+      success: true,
+      path: filePath,
+      size: Buffer.byteLength(content, "utf-8"),
+      diff: diffRecord
+    });
+  } catch (err: any) {
+    console.error("[PutFile] Error saving file:", err.message);
+    return reply.status(500).send({ error: "Failed to save file." });
+  }
+});
+
+// REST: Get per-file or workspace-wide unified diff history
+app.get("/api/projects/:id/diffs", { preHandler: [authMiddleware] }, async (req: FastifyRequest, reply: FastifyReply) => {
+  const projectId = (req.params as any).id;
+  const filePath = (req.query as any)?.path as string | undefined;
+  const user = (req as any).user;
+
+  if (!isValidProjectId(projectId)) {
+    return reply.status(400).send({ error: "Invalid project ID format." });
+  }
+  try {
+    const project = await prisma.project.findUnique({ where: { id: projectId } });
+    if (!project || (user.role !== "admin" && project.tenantId !== user.tenantId)) {
+      return reply.status(404).send({ error: "Project not found." });
+    }
+    const basePath = path.resolve(__dirname, "../../../generated", projectId);
+    const diffs = loadFileHistory(basePath, filePath);
+    return reply.send({ diffs: diffs.slice().reverse() });
+  } catch (err: any) {
+    console.error("[GetDiffs] Error fetching diff history:", err.message);
+    return reply.status(500).send({ error: "Failed to fetch diff history." });
+  }
+});
+
+// REST: Request AI revision of planning specifications while in AWAITING_APPROVAL
+app.post("/api/projects/:id/revise-specs", { preHandler: [authMiddleware, requireRole(["admin", "user", "developer"]), pipelineRateLimiter.preHandler] }, async (req: FastifyRequest, reply: FastifyReply) => {
+  const projectId = (req.params as any).id;
+  const user = (req as any).user;
+  const { feedback } = (req.body as any) || {};
+
+  if (!isValidProjectId(projectId)) {
+    return reply.status(400).send({ error: "Invalid project ID format." });
+  }
+  if (!feedback || typeof feedback !== "string" || !feedback.trim()) {
+    return reply.status(400).send({ error: "Revision feedback is required." });
+  }
+  if (activeProjectExecutions.has(projectId)) {
+    return reply.status(409).send({ error: "Another pipeline task is already running for this project." });
+  }
+
+  try {
+    const run = await prisma.agentRun.findUnique({
+      where: { id: projectId },
+      include: { project: true }
+    });
+    if (!run || (user.role !== "admin" && run.project.tenantId !== user.tenantId)) {
+      return reply.status(404).send({ error: "Project run not found." });
+    }
+
+    const basePath = path.resolve(__dirname, "../../../generated", projectId);
+    const settings = loadSettings();
+    const provider = settings.selectedProvider || "google";
+    const targetModel = settings.selectedModel || "gemini-2.5-flash";
+
+    activeProjectExecutions.add(projectId);
+    reply.send({ success: true, message: "Specification revision started." });
+
+    (async () => {
+      const logQueue = createSerializedQueue();
+      let liveLogs: any[] = [];
+      try { liveLogs = JSON.parse((run.logs as string) || "[]"); } catch { }
+      const addLog = async (agent: string, message: string, type: "info" | "success" | "warning" | "error" = "info") => {
+        liveLogs.push({ timestamp: new Date().toLocaleTimeString(), agent, message, type });
+        await logQueue(async () => {
+          await prisma.agentRun.updateMany({ where: { projectId }, data: { logs: JSON.stringify(liveLogs) } });
+        });
+        notifyClients(projectId, { projectId, status: "AWAITING_APPROVAL", logs: liveLogs });
+      };
+
+      try {
+        await addLog("Software Architect", `Applying user specification revision feedback: "${feedback.trim().slice(0, 200)}"`, "info");
+        const loopRes = await runToolUsingAgentLoop({
+          projectId,
+          projectDir: basePath,
+          language: run.project.programmingLanguage || "typescript",
+          agentName: "Software Architect",
+          systemPrompt: `${getPersonaSystemPrompt("Software Architect")}\n\nYou are revising planning specifications in docs/ and data/ before code generation. Use list_files, read_file, edit_file, and write_file to update docs/prd.md, docs/architecture.md, data/database.md, docs/ui_ux.md, and docs/contract.json consistently.`,
+          initialPrompt: `The user requested the following revisions to the planning specifications before approving code synthesis:\n\n${feedback.trim()}\n\nInspect the existing docs/ files and apply surgical updates so all specifications and docs/contract.json stay consistent.`,
+          providerConfig: {
+            provider,
+            model: targetModel,
+            googleApiKey: settings.googleApiKey,
+            anthropicApiKey: settings.anthropicApiKey,
+            openaiApiKey: settings.openaiApiKey,
+            ollamaIp: settings.ollamaIp,
+            fallbackProviders: settings.fallbackProviders
+          },
+          maxTurns: 6,
+          isCancelled: () => cancelledRuns.has(projectId),
+          validateOllamaUrl,
+          addLog
+        });
+        await addLog("Software Architect", `Specification revision completed (${loopRes.modifiedFiles.length} file(s) updated): ${loopRes.summary.slice(0, 220)}`, "success");
+      } catch (err: any) {
+        await addLog("Software Architect", `Spec revision error: ${err?.message || "Unknown error"}`, "error");
+      } finally {
+        activeProjectExecutions.delete(projectId);
+      }
+    })();
+  } catch (err: any) {
+    console.error("[ReviseSpecs] Error:", err.message);
+    return reply.status(500).send({ error: "Failed to initiate specification revision." });
+  }
+});
+
+// REST: Interactive Follow-Up Iteration ("Add Feature / Fix Bug" surgical loop on existing workspace)
+app.post("/api/projects/:id/iterate", { preHandler: [authMiddleware, requireRole(["admin", "user", "developer"]), pipelineRateLimiter.preHandler] }, async (req: FastifyRequest, reply: FastifyReply) => {
+  const projectId = (req.params as any).id;
+  const user = (req as any).user;
+  const { instruction, pushToVcs, createPr } = (req.body as any) || {};
+
+  if (!isValidProjectId(projectId)) {
+    return reply.status(400).send({ error: "Invalid project ID format." });
+  }
+  if (!instruction || typeof instruction !== "string" || !instruction.trim()) {
+    return reply.status(400).send({ error: "An iteration instruction is required." });
+  }
+  if (activeProjectExecutions.has(projectId)) {
+    return reply.status(409).send({ error: "A pipeline or iteration task is already running for this project." });
+  }
+
+  try {
+    const run = await prisma.agentRun.findUnique({
+      where: { id: projectId },
+      include: { project: { include: { tenant: true } } }
+    });
+    if (!run || (user.role !== "admin" && run.project.tenantId !== user.tenantId)) {
+      return reply.status(404).send({ error: "Project not found." });
+    }
+
+    const settings = loadSettings();
+    let currentCost = { promptTokens: 0, completionTokens: 0, costUSD: 0 };
+    try {
+      const parsed = JSON.parse((run.costInfo as string) || "{}");
+      currentCost = {
+        promptTokens: Number(parsed.promptTokens) || 0,
+        completionTokens: Number(parsed.completionTokens) || 0,
+        costUSD: Number(parsed.costUSD) || 0
+      };
+    } catch { }
+
+    const budgetCheck = checkBudgetGuard({
+      currentRunCostUsd: currentCost.costUSD,
+      runBudgetUsd: run.project.budgetUsd ?? settings.defaultRunBudgetUsd,
+      tenantMonthlyBudgetUsd: run.project.tenant?.monthlyBudgetUsd ?? null
+    });
+    if (!budgetCheck.allowed) {
+      return reply.status(402).send({ error: budgetCheck.reason || "Budget cap reached." });
+    }
+
+    const basePath = path.resolve(__dirname, "../../../generated", projectId);
+    if (!fs.existsSync(basePath)) {
+      return reply.status(404).send({ error: "Project workspace directory not found on disk." });
+    }
+
+    activeProjectExecutions.add(projectId);
+    cancelledRuns.delete(projectId);
+
+    await prisma.agentRun.updateMany({ where: { projectId }, data: { status: "GENERATING" } });
+    notifyClients(projectId, { projectId, status: "GENERATING" });
+    reply.send({ success: true, message: "Follow-up surgical iteration started." });
+
+    (async () => {
+      const dbQueue = createSerializedQueue();
+      let liveLogs: any[] = [];
+      try { liveLogs = JSON.parse((run.logs as string) || "[]"); } catch { }
+
+      const addLog = async (agent: string, message: string, type: "info" | "success" | "warning" | "error" = "info") => {
+        liveLogs.push({ timestamp: new Date().toLocaleTimeString(), agent, message, type });
+        await dbQueue(async () => {
+          await prisma.agentRun.updateMany({ where: { projectId }, data: { logs: JSON.stringify(liveLogs) } });
+        });
+        notifyClients(projectId, { projectId, status: "GENERATING", logs: liveLogs });
+      };
+
+      const onTokenUsage = async (inTok: number, outTok: number) => {
+        currentCost.promptTokens += inTok || 0;
+        currentCost.completionTokens += outTok || 0;
+        currentCost.costUSD = Number((currentCost.costUSD + calculateLlmCost(inTok || 0, outTok || 0).totalCost).toFixed(5));
+        await dbQueue(async () => {
+          await prisma.agentRun.updateMany({ where: { projectId }, data: { costInfo: JSON.stringify(currentCost) } });
+        });
+      };
+
+      try {
+        await addLog("Iteration Agent", `Received follow-up request from ${user.username || "user"}: "${instruction.trim()}"`, "info");
+        const { digest } = indexWorkspaceSignatures(basePath, 50);
+
+        const result = await runToolUsingAgentLoop({
+          projectId,
+          projectDir: basePath,
+          language: run.project.programmingLanguage || "typescript",
+          agentName: "Iteration Agent",
+          systemPrompt: `${getPersonaSystemPrompt("Developer Agent")}\n\nYou are executing a targeted follow-up feature or bug-fix request on an existing codebase. Prefer read_file and edit_file for minimal, surgical changes. Always run run_check('security_scan') and run_check('build') before finishing.`,
+          cacheablePrefix: digest,
+          initialPrompt: `Follow-up engineering request:\n${instruction.trim()}\n\nInspect the relevant files using list_files/read_file, implement the requested changes cleanly with edit_file/write_file, update or add tests, and verify with run_check('security_scan') and run_check('build').`,
+          providerConfig: {
+            provider: settings.selectedProvider || "google",
+            model: settings.selectedModel || "gemini-2.5-flash",
+            googleApiKey: settings.googleApiKey,
+            anthropicApiKey: settings.anthropicApiKey,
+            openaiApiKey: settings.openaiApiKey,
+            ollamaIp: settings.ollamaIp,
+            fallbackProviders: settings.fallbackProviders
+          },
+          maxTurns: 10,
+          isCancelled: () => cancelledRuns.has(projectId),
+          validateOllamaUrl,
+          addLog,
+          onTokenUsage
+        });
+
+        const buildCheck = await runAllowlistedCheck(basePath, run.project.programmingLanguage || "typescript", "build");
+        const scorecard = buildVerificationScorecard(basePath, {
+          buildStatus: buildCheck.skipped ? "pending" : (buildCheck.passed ? "pass" : "fail"),
+          buildSummary: buildCheck.skipped ? "Deferred to QA Runner" : (buildCheck.passed ? "Build verified after iteration" : "Build reported issues")
+        });
+
+        await addLog(
+          "Iteration Agent",
+          `Iteration complete in ${result.turnsUsed} turn(s) (${result.modifiedFiles.length} file(s) modified: ${result.modifiedFiles.join(", ") || "none"}). ${result.summary.slice(0, 240)}`,
+          "success"
+        );
+
+        if ((pushToVcs || createPr) && run.project.vcsRepoUrl) {
+          const gitRes = await pushToGithub(projectId, run.project.vcsRepoUrl, Boolean(createPr), `feat(valkyrie): ${instruction.trim().slice(0, 60)}`);
+          await addLog("Iteration Agent", gitRes.message, gitRes.success ? "success" : "warning");
+        } else {
+          await pushToGithub(projectId, "", false, `feat(valkyrie): ${instruction.trim().slice(0, 60)}`);
+        }
+
+        await prisma.agentRun.updateMany({
+          where: { projectId },
+          data: {
+            status: "ACTIVE",
+            logs: JSON.stringify(liveLogs),
+            costInfo: JSON.stringify(currentCost),
+            verificationReport: JSON.stringify(scorecard)
+          }
+        });
+        notifyClients(projectId, { projectId, status: "ACTIVE", logs: liveLogs });
+      } catch (err: any) {
+        const isCancel = err?.message === "SWARM_CANCELLED";
+        await addLog("Iteration Agent", isCancel ? "Iteration cancelled by user." : `Iteration failed: ${err?.message || "Unknown error"}`, isCancel ? "warning" : "error");
+        await prisma.agentRun.updateMany({
+          where: { projectId },
+          data: { status: "ACTIVE", logs: JSON.stringify(liveLogs) }
+        });
+        notifyClients(projectId, { projectId, status: "ACTIVE", logs: liveLogs });
+      } finally {
+        activeProjectExecutions.delete(projectId);
+      }
+    })();
+  } catch (err: any) {
+    console.error("[IterateProject] Error:", err.message);
+    return reply.status(500).send({ error: "Failed to launch iteration loop." });
+  }
+});
+
+// REST: Resume an INTERRUPTED or BUDGET_EXCEEDED run from its last saved checkpoint
+app.post("/api/projects/:id/resume", { preHandler: [authMiddleware, requireRole(["admin", "user", "developer"]), pipelineRateLimiter.preHandler] }, async (req: FastifyRequest, reply: FastifyReply) => {
+  const projectId = (req.params as any).id;
+  const user = (req as any).user;
+  const { newBudgetUsd } = (req.body as any) || {};
+
+  if (!isValidProjectId(projectId)) {
+    return reply.status(400).send({ error: "Invalid project ID format." });
+  }
+  if (activeProjectExecutions.has(projectId)) {
+    return reply.status(409).send({ error: "Pipeline is already running for this project." });
+  }
+
+  try {
+    const project = await prisma.project.findUnique({ where: { id: projectId } });
+    if (!project || (user.role !== "admin" && project.tenantId !== user.tenantId)) {
+      return reply.status(404).send({ error: "Project not found." });
+    }
+    if (newBudgetUsd !== undefined && newBudgetUsd !== "" && Number.isFinite(Number(newBudgetUsd)) && Number(newBudgetUsd) >= 0) {
+      await prisma.project.update({
+        where: { id: projectId },
+        data: { budgetUsd: Number(newBudgetUsd) }
+      });
+    }
+
+    cancelledRuns.delete(projectId);
+    await prisma.agentRun.updateMany({ where: { projectId }, data: { status: "GENERATING" } });
+    notifyClients(projectId, { projectId, status: "GENERATING" });
+
+    // Resume with disk cache enabled so completed waves & files are reused immediately
+    runDeveloperSynthesis(projectId, true);
+    return reply.send({ success: true, message: "Resumed pipeline from last saved wave checkpoint." });
+  } catch (err: any) {
+    console.error("[ResumeProject] Error:", err.message);
+    return reply.status(500).send({ error: "Failed to resume pipeline." });
+  }
+});
+
+// REST: Push feature branch & open/update a GitHub Pull Request
+app.post("/api/projects/:id/create-pr", { preHandler: [authMiddleware, requireRole(["admin", "user", "developer"]), pipelineRateLimiter.preHandler] }, async (req: FastifyRequest, reply: FastifyReply) => {
+  const projectId = (req.params as any).id;
+  const user = (req as any).user;
+
+  if (!isValidProjectId(projectId)) {
+    return reply.status(400).send({ error: "Invalid project ID format." });
+  }
+  try {
+    const project = await prisma.project.findUnique({ where: { id: projectId } });
+    if (!project || (user.role !== "admin" && project.tenantId !== user.tenantId)) {
+      return reply.status(404).send({ error: "Project not found." });
+    }
+    if (!project.vcsRepoUrl) {
+      return reply.status(400).send({ error: "This project has no configured GitHub repository URL." });
+    }
+    const result = await pushToGithub(projectId, project.vcsRepoUrl, true);
+    if (!result.success) {
+      return reply.status(502).send({ error: result.message });
+    }
+    return reply.send(result);
+  } catch (err: any) {
+    console.error("[CreatePR] Error:", err.message);
+    return reply.status(500).send({ error: "Failed to open GitHub Pull Request." });
+  }
+});
+
 // REST: Download entire synthesized workspace as a PKZIP archive
 app.get("/api/projects/:id/download", { preHandler: [authMiddleware] }, async (req: FastifyRequest, reply: FastifyReply) => {
   const projectId = (req.params as any).id;
@@ -3072,7 +3805,7 @@ app.get("/api/projects/:id/download", { preHandler: [authMiddleware] }, async (r
       const items = fs.readdirSync(dir);
       for (const item of items) {
         if (entries.length >= MAX_ZIP_FILES || totalBytes >= MAX_ZIP_BYTES) break;
-        if (item === "node_modules" || item === ".git" || item === ".next") continue;
+        if (item === "node_modules" || item === ".git" || item === ".next" || item === ".valkyrie") continue;
         const fullPath = path.join(dir, item);
         const relPath = relBase ? `${relBase}/${item}` : item;
         const stat = fs.lstatSync(fullPath);
@@ -3345,7 +4078,7 @@ function getFilesRecursively(dir: string, baseDir: string = dir): Array<{ name: 
   if (!fs.existsSync(dir)) return results;
   const list = fs.readdirSync(dir);
   for (const file of list) {
-    if (file === ".git" || file === "node_modules" || file === ".next") continue;
+    if (file === ".git" || file === ".valkyrie" || file === "node_modules" || file === ".next") continue;
     const filePath = path.join(dir, file);
     const stat = fs.lstatSync(filePath);
     if (stat.isSymbolicLink()) continue;
@@ -3832,11 +4565,20 @@ Output files structured with path headers:
         });
       }
 
+      const qaProjectDir = path.resolve(__dirname, "../../../generated", projectId);
+      const passedScorecard = buildVerificationScorecard(qaProjectDir, {
+        buildStatus: "pass",
+        buildSummary: "QA Runner build succeeded",
+        testStatus: "pass",
+        testSummary: "All QA Runner automated test suites passed"
+      });
+
       await prisma.agentRun.updateMany({
         where: { projectId },
         data: {
           logs: JSON.stringify(updatedLogs),
-          status: "ACTIVE"
+          status: "ACTIVE",
+          verificationReport: JSON.stringify(passedScorecard)
         }
       });
       qaFixAttemptHistory.delete(projectId);
@@ -4161,8 +4903,13 @@ async function updateGithubIssue(
   }
 }
 
-// Git Init, Commit & Remote GitHub push executor
-async function pushToGithub(projectId: string, repoUrl: string) {
+// Git Init, Commit & Remote GitHub push executor (supports direct branch push OR Pull Request workflow)
+async function pushToGithub(
+  projectId: string,
+  repoUrl: string,
+  openPullRequest: boolean = process.env.GITHUB_PR_WORKFLOW === "true",
+  commitMessage: string = "Scaffold from Valkyrie multi-agent swarm"
+): Promise<{ success: boolean; message: string; commitHash?: string; commitLink?: string; prUrl?: string }> {
   if (!isValidProjectId(projectId)) {
     return { success: false, message: "Invalid project ID format." };
   }
@@ -4180,19 +4927,29 @@ async function pushToGithub(projectId: string, repoUrl: string) {
 
   // Load token based on Git Auth configuration
   let token = process.env.GITHUB_TOKEN || "";
+  let projectRecord: any = null;
   try {
-    const project = await prisma.project.findUnique({
+    projectRecord = await prisma.project.findUnique({
       where: { id: projectId }
     });
-    if (project && project.vcsAuthType === "github_app" && project.githubInstallationId) {
-      console.log(`[GitHubApp] Project configured to use GitHub App authorization. Exchanging token for installation: ${project.githubInstallationId}...`);
-      token = await getGitHubAppToken(project.githubInstallationId);
+    if (projectRecord && projectRecord.vcsAuthType === "github_app" && projectRecord.githubInstallationId) {
+      console.log(`[GitHubApp] Project configured to use GitHub App authorization. Exchanging token for installation: ${projectRecord.githubInstallationId}...`);
+      token = await getGitHubAppToken(projectRecord.githubInstallationId);
     }
   } catch (e: any) {
     console.error("[GitHubApp] Failed to load project auth preferences:", e.message);
   }
 
   try {
+    // Ensure .valkyrie metadata directory is never committed to user repositories
+    const gitignorePath = path.join(dirPath, ".gitignore");
+    try {
+      const existingIgnore = fs.existsSync(gitignorePath) ? fs.readFileSync(gitignorePath, "utf-8") : "";
+      if (!existingIgnore.includes(".valkyrie/")) {
+        fs.writeFileSync(gitignorePath, `${existingIgnore.trimEnd()}\n.valkyrie/\n`.trimStart(), "utf-8");
+      }
+    } catch { }
+
     await execFileAsync("git", ["init"], { cwd: dirPath });
     await execFileAsync("git", ["config", "user.name", "Valkyrie Swarm"], { cwd: dirPath });
     await execFileAsync("git", ["config", "user.email", "swarm@valkyrie.app"], { cwd: dirPath });
@@ -4205,7 +4962,7 @@ async function pushToGithub(projectId: string, repoUrl: string) {
     await execFileAsync("git", ["add", "."], { cwd: dirPath });
 
     try {
-      await execFileAsync("git", ["commit", "-m", "Scaffold from Valkyrie multi-agent swarm"], { cwd: dirPath });
+      await execFileAsync("git", ["commit", "-m", commitMessage], { cwd: dirPath });
     } catch (commitErr: any) {
       const fullOutput = `${commitErr.message || ''} ${commitErr.stdout || ''} ${commitErr.stderr || ''}`;
       if (!fullOutput.includes("nothing to commit") && !fullOutput.includes("working tree clean")) {
@@ -4227,10 +4984,11 @@ async function pushToGithub(projectId: string, repoUrl: string) {
       } catch (e) { }
 
       await execFileAsync("git", ["remote", "add", "origin", sanitizedRemoteUrl], { cwd: dirPath });
-      await execFileAsync("git", ["branch", "-M", "main"], { cwd: dirPath });
+      const targetBranch = openPullRequest ? `valkyrie/${projectId}` : "main";
+      await execFileAsync("git", ["branch", "-M", targetBranch], { cwd: dirPath });
       await execFileAsync(
         "git",
-        ["-c", `http.extraHeader=Authorization: Basic ${basicAuth}`, "push", "-u", "origin", "main", "--force"],
+        ["-c", `http.extraHeader=Authorization: Basic ${basicAuth}`, "push", "-u", "origin", targetBranch, "--force"],
         { cwd: dirPath }
       );
 
@@ -4242,6 +5000,50 @@ async function pushToGithub(projectId: string, repoUrl: string) {
 
       const cleanRepoUrl = repoUrl.endsWith(".git") ? repoUrl.slice(0, -4) : repoUrl;
       const commitLink = commitHash ? `${cleanRepoUrl}/commit/${commitHash}` : "";
+
+      if (openPullRequest) {
+        const ghRepoPath = extractGithubRepoPath(repoUrl);
+        if (ghRepoPath) {
+          const scorecard = buildVerificationScorecard(dirPath);
+          const prBody = [
+            `## Valkyrie Multi-Agent Swarm Delivery`,
+            `**Project:** ${projectRecord?.name || projectId} (\`${projectRecord?.programmingLanguage || "unknown"}\`)`,
+            ``,
+            `### Verification Summary`,
+            `- **Static OWASP Security Scan:** ${scorecard.security.status.toUpperCase()} (${scorecard.security.highCount} high, ${scorecard.security.mediumCount} medium)`,
+            `- **Commit:** \`${commitHash || "HEAD"}\``,
+            ``,
+            `Generated and audited autonomously by Valkyrie.`
+          ].join("\n");
+          const prRes = await createOrUpdatePullRequest({
+            repoPath: ghRepoPath,
+            token,
+            headBranch: targetBranch,
+            baseBranch: "main",
+            title: `[Valkyrie] ${projectRecord?.name || projectId}`,
+            body: prBody
+          });
+          if (prRes.success && prRes.prUrl) {
+            await prisma.project.update({
+              where: { id: projectId },
+              data: { prUrl: prRes.prUrl }
+            }).catch(() => {});
+            return {
+              success: true,
+              message: prRes.message,
+              commitHash,
+              commitLink,
+              prUrl: prRes.prUrl
+            };
+          }
+          return {
+            success: true,
+            message: `Pushed branch '${targetBranch}' to ${repoUrl} (PR note: ${prRes.message})`,
+            commitHash,
+            commitLink
+          };
+        }
+      }
 
       return {
         success: true,
@@ -4330,6 +5132,18 @@ app.get("/api/admin/stats", { preHandler: [authMiddleware, requireRole(["admin"]
 const start = async () => {
   try {
     await seedDatabase();
+    // Crash recovery: transition orphaned in-flight runs from a previous process into resumable INTERRUPTED state
+    try {
+      const recovered = await prisma.agentRun.updateMany({
+        where: { status: { in: ["PLANNING", "GENERATING", "AUDITING", "DOCUMENTING"] } },
+        data: { status: "INTERRUPTED" }
+      });
+      if (recovered.count > 0) {
+        console.log(`[CheckpointRecovery] Marked ${recovered.count} interrupted run(s) as resumable (INTERRUPTED).`);
+      }
+    } catch (recErr: any) {
+      console.warn("[CheckpointRecovery] Startup recovery check skipped:", recErr?.message);
+    }
     await app.listen({ port: PORT, host: "0.0.0.0" });
     console.log(`Valkyrie Orchestrator running on http://0.0.0.0:${PORT}`);
   } catch (err: any) {
