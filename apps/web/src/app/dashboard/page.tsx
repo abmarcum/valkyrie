@@ -3,6 +3,7 @@
 import React, { useState, useEffect, useRef } from "react";
 import { useRouter } from "next/navigation";
 import { ORCHESTRATOR_URL } from "@/lib/config";
+import { getUserSession, type UserSession } from "@/lib/auth";
 
 interface Project {
   id: string;
@@ -12,12 +13,6 @@ interface Project {
   cloud: string;
   status: string;
   createdAt: string;
-}
-
-interface UserSession {
-  username: string;
-  role: string;
-  tenantId: string;
 }
 
 interface Company {
@@ -55,22 +50,6 @@ export default function Dashboard() {
   const [vcsRepo, setVcsRepo] = useState("");
   const [vcsAuthType, setVcsAuthType] = useState("personal_access_token");
   const [githubInstallationId, setGithubInstallationId] = useState("");
-
-  const getSession = (): UserSession | null => {
-    if (typeof window === "undefined") return null;
-    const token = localStorage.getItem("token");
-    if (!token) return null;
-    try {
-      const payload = JSON.parse(atob(token.split(".")[1]));
-      return {
-        username: payload.username,
-        role: payload.role,
-        tenantId: payload.tenantId
-      };
-    } catch (e) {
-      return null;
-    }
-  };
 
   const fetchProjects = async (token: string) => {
     try {
@@ -119,7 +98,7 @@ export default function Dashboard() {
   };
 
   useEffect(() => {
-    const session = getSession();
+    const session = getUserSession();
     if (!session) {
       router.push("/login");
       return;
@@ -167,10 +146,16 @@ export default function Dashboard() {
     }
   };
 
+  const MAX_UPLOAD_SIZE_BYTES = 10 * 1024 * 1024; // 10 MB
+
   const handleFileUpload = async (files: FileList | File[]) => {
     const fileArray = Array.from(files);
     
     for (const file of fileArray) {
+      if (file.size > MAX_UPLOAD_SIZE_BYTES) {
+        alert(`File '${file.name}' exceeds the 10 MB upload limit.`);
+        continue;
+      }
       const fileId = `file-${Date.now()}-${Math.random().toString(36).substring(2, 7)}`;
       const isPdf = file.name.toLowerCase().endsWith(".pdf") || file.type === "application/pdf";
       const isTxt = file.name.toLowerCase().endsWith(".txt") || file.type === "text/plain";

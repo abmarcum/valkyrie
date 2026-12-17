@@ -3,6 +3,7 @@
 import React, { useState, useEffect, useRef } from "react";
 import { useParams, useRouter } from "next/navigation";
 import { ORCHESTRATOR_URL } from "@/lib/config";
+import { getUserSession, sanitizeExternalUrl, sanitizeMarkdownHref, type UserSession } from "@/lib/auth";
 
 interface LogMessage {
   timestamp: string;
@@ -14,12 +15,6 @@ interface LogMessage {
 interface Milestone {
   name: string;
   status: "idle" | "running" | "success" | "failed";
-}
-
-interface UserSession {
-  username: string;
-  role: string;
-  tenantId: string;
 }
 
 interface ProjectData {
@@ -35,16 +30,69 @@ interface ProjectData {
   files: Array<{ path: string; size: number; tokens?: number; costUSD?: number }>;
 }
 
-function renderFormattedInlineText(text: string) {
-  let formatted = text
-    .replace(/`([^`]+)`/g, '<code class="px-1.5 py-0.5 rounded bg-slate-800 text-violet-300 font-mono text-[11px] border border-slate-700">$1</code>')
-    .replace(/\*\*([^*]+)\*\*/g, '<strong class="font-bold text-slate-100">$1</strong>')
-    .replace(/\*([^*]+)\*/g, '<em class="italic text-slate-300">$1</em>')
-    .replace(/\[([^\]]+)\]\(([^)]+)\)/g, '<a href="$2" target="_blank" rel="noopener noreferrer" class="text-violet-400 underline hover:text-violet-300">$1</a>');
-  return <span dangerouslySetInnerHTML={{ __html: formatted }} />;
+function renderFormattedInlineText(text: string): React.ReactNode {
+  const tokenRegex = /`([^`]+)`|\*\*([^*]+)\*\*|\*([^*]+)\*|\[([^\]]+)\]\(([^)]+)\)/g;
+  const nodes: React.ReactNode[] = [];
+  let lastIndex = 0;
+  let match: RegExpExecArray | null;
+  let keyIdx = 0;
+
+  while ((match = tokenRegex.exec(text)) !== null) {
+    if (match.index > lastIndex) {
+      nodes.push(text.slice(lastIndex, match.index));
+    }
+
+    if (match[1] !== undefined) {
+      nodes.push(
+        <code
+          key={`inline-${keyIdx++}`}
+          className="px-1.5 py-0.5 rounded bg-slate-800 text-violet-300 font-mono text-[11px] border border-slate-700"
+        >
+          {match[1]}
+        </code>
+      );
+    } else if (match[2] !== undefined) {
+      nodes.push(
+        <strong key={`inline-${keyIdx++}`} className="font-bold text-slate-100">
+          {match[2]}
+        </strong>
+      );
+    } else if (match[3] !== undefined) {
+      nodes.push(
+        <em key={`inline-${keyIdx++}`} className="italic text-slate-300">
+          {match[3]}
+        </em>
+      );
+    } else if (match[4] !== undefined && match[5] !== undefined) {
+      const safeHref = sanitizeMarkdownHref(match[5]);
+      if (safeHref) {
+        nodes.push(
+          <a
+            key={`inline-${keyIdx++}`}
+            href={safeHref}
+            target="_blank"
+            rel="noopener noreferrer"
+            className="text-violet-400 underline hover:text-violet-300"
+          >
+            {match[4]}
+          </a>
+        );
+      } else {
+        nodes.push(match[4]);
+      }
+    }
+
+    lastIndex = tokenRegex.lastIndex;
+  }
+
+  if (lastIndex < text.length) {
+    nodes.push(text.slice(lastIndex));
+  }
+
+  return <span>{nodes}</span>;
 }
 
-function SimpleMarkdownView({ content }: { content: string }) {
+const SimpleMarkdownView = React.memo(function SimpleMarkdownView({ content }: { content: string }) {
   const lines = content.split(/\r?\n/);
   const elements: React.ReactNode[] = [];
 
@@ -208,7 +256,7 @@ function SimpleMarkdownView({ content }: { content: string }) {
   if (inTable) flushTable("end");
 
   return <div className="space-y-1 font-sans">{elements}</div>;
-}
+});
 
 export default function RunPipeline() {
   const router = useRouter();
@@ -231,24 +279,8 @@ export default function RunPipeline() {
     }
   };
 
-  const getSession = (): UserSession | null => {
-    if (typeof window === "undefined") return null;
-    const token = localStorage.getItem("token");
-    if (!token) return null;
-    try {
-      const payload = JSON.parse(atob(token.split(".")[1]));
-      return {
-        username: payload.username,
-        role: payload.role,
-        tenantId: payload.tenantId
-      };
-    } catch (e) {
-      return null;
-    }
-  };
-
   useEffect(() => {
-    const session = getSession();
+    const session = getUserSession();
     if (!session) {
       router.push("/login");
       return;
@@ -429,6 +461,25 @@ export default function RunPipeline() {
     const token = localStorage.getItem("token");
     if (!token) return;
 
+    const TERMINAL_STATUSES = new Set(["ACTIVE", "FAILED", "CANCELLED", "COMPLETED"]);
+    let isTerminal = false;
+    let sseConnected = false;
+    let pollTimeout: ReturnType<typeof setTimeout> | null = null;
+    let cancelled = false;
+
+    const scheduleNextPoll = () => {
+      if (cancelled || isTerminal) return;
+      if (pollTimeout) clearTimeout(pollTimeout);
+      const delayMs = sseConnected ? 5000 : 2000;
+      pollTimeout = setTimeout(() => {
+        if (!document.hidden) {
+          void fetchRunState();
+        } else {
+          scheduleNextPoll();
+        }
+      }, delayMs);
+    };
+
     // Helper to fetch latest run state via REST
     const fetchRunState = async () => {
       try {
@@ -455,6 +506,9 @@ export default function RunPipeline() {
             setLogs(data.logs);
           }
           if (data.status) {
+            if (TERMINAL_STATUSES.has(data.status)) {
+              isTerminal = true;
+            }
             // Update milestones based on status
             const activeRoleMap: Record<string, string> = {
               "ACTIVE": "Product Manager",
@@ -470,17 +524,20 @@ export default function RunPipeline() {
         }
       } catch (e) {
         console.error("Error fetching run state via REST:", e);
+      } finally {
+        scheduleNextPoll();
       }
     };
 
     // Immediate REST fetch on page load
-    fetchRunState();
-
-    // REST polling interval fallback every 2 seconds
-    const pollInterval = setInterval(fetchRunState, 2000);
+    void fetchRunState();
 
     // Connect to SSE stream passing OAuth token in query params
-    const eventSource = new EventSource(`${ORCHESTRATOR_URL}/api/projects/${id}/stream?token=${token}`);
+    const eventSource = new EventSource(`${ORCHESTRATOR_URL}/api/projects/${id}/stream?token=${encodeURIComponent(token)}`);
+
+    eventSource.onopen = () => {
+      sseConnected = true;
+    };
 
     eventSource.onmessage = (event) => {
       try {
@@ -488,6 +545,11 @@ export default function RunPipeline() {
         if (data.error) {
           console.error(data.error);
           return;
+        }
+
+        if (data.status && TERMINAL_STATUSES.has(data.status)) {
+          isTerminal = true;
+          if (pollTimeout) clearTimeout(pollTimeout);
         }
 
         if (data.milestones && data.milestones.length > 0) {
@@ -506,11 +568,13 @@ export default function RunPipeline() {
     };
 
     eventSource.onerror = (err) => {
+      sseConnected = false;
       console.error("EventSource connection issue, relying on REST polling:", err);
     };
 
     return () => {
-      clearInterval(pollInterval);
+      cancelled = true;
+      if (pollTimeout) clearTimeout(pollTimeout);
       eventSource.close();
     };
   }, [id]);
@@ -646,9 +710,9 @@ export default function RunPipeline() {
                 </div>
 
                 <div className="flex flex-wrap items-center gap-2">
-                  {projectData.vcsRepoUrl && (
+                  {sanitizeExternalUrl(projectData.vcsRepoUrl) && (
                     <a
-                      href={projectData.vcsRepoUrl}
+                      href={sanitizeExternalUrl(projectData.vcsRepoUrl)!}
                       target="_blank"
                       rel="noopener noreferrer"
                       className="inline-flex items-center space-x-2 px-3 py-1.5 rounded-lg bg-slate-800 hover:bg-slate-700 border border-slate-700 text-slate-200 text-xs font-semibold transition-all shadow-sm active:scale-95 cursor-pointer"

@@ -12,9 +12,20 @@ function OAuthCallbackHandler() {
 
   useEffect(() => {
     const code = searchParams.get("code");
+    const returnedState = searchParams.get("state");
     if (!code) {
       setError("No authorization code provided in the callback URL.");
       return;
+    }
+
+    const expectedState = typeof window !== "undefined" ? sessionStorage.getItem("oauth_state") : null;
+    if (expectedState && returnedState !== expectedState) {
+      sessionStorage.removeItem("oauth_state");
+      setError("Invalid OAuth state parameter. Please try signing in again.");
+      return;
+    }
+    if (typeof window !== "undefined") {
+      sessionStorage.removeItem("oauth_state");
     }
 
     const exchangeCode = async () => {

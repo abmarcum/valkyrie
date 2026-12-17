@@ -3,12 +3,7 @@
 import React, { useState, useEffect } from "react";
 import { useRouter } from "next/navigation";
 import { ORCHESTRATOR_URL } from "@/lib/config";
-
-interface UserSession {
-  username: string;
-  role: string;
-  tenantId: string;
-}
+import { generateSecureRandomHex, getUserSession, type UserSession } from "@/lib/auth";
 
 interface Company {
   id: string;
@@ -71,24 +66,6 @@ export default function AdminDashboard() {
   const [newUserTenantId, setNewUserTenantId] = useState("");
   const [creatingUser, setCreatingUser] = useState(false);
 
-  const [projectCount, setProjectCount] = useState(0);
-
-  const getSession = (): UserSession | null => {
-    if (typeof window === "undefined") return null;
-    const token = localStorage.getItem("token");
-    if (!token) return null;
-    try {
-      const payload = JSON.parse(atob(token.split(".")[1]));
-      return {
-        username: payload.username,
-        role: payload.role,
-        tenantId: payload.tenantId
-      };
-    } catch (e) {
-      return null;
-    }
-  };
-
   const fetchSettings = async (token: string) => {
     try {
       const response = await fetch(`${ORCHESTRATOR_URL}/api/admin/settings`, {
@@ -112,9 +89,15 @@ export default function AdminDashboard() {
 
   const fetchAdminLists = async (token: string) => {
     try {
-      const resCompanies = await fetch(`${ORCHESTRATOR_URL}/api/admin/companies`, {
-        headers: { "Authorization": `Bearer ${token}` }
-      });
+      const [resCompanies, resUsers] = await Promise.all([
+        fetch(`${ORCHESTRATOR_URL}/api/admin/companies`, {
+          headers: { "Authorization": `Bearer ${token}` }
+        }),
+        fetch(`${ORCHESTRATOR_URL}/api/admin/users`, {
+          headers: { "Authorization": `Bearer ${token}` }
+        })
+      ]);
+
       if (resCompanies.ok) {
         const data = await resCompanies.json();
         setCompanies(data);
@@ -123,9 +106,6 @@ export default function AdminDashboard() {
         }
       }
 
-      const resUsers = await fetch(`${ORCHESTRATOR_URL}/api/admin/users`, {
-        headers: { "Authorization": `Bearer ${token}` }
-      });
       if (resUsers.ok) {
         const data = await resUsers.json();
         setUsersList(data);
@@ -265,30 +245,29 @@ export default function AdminDashboard() {
   };
 
   const rotateApiKey = () => {
-    setApiKey("valk_live_" + Math.random().toString(36).substring(2, 8) + "..." + Math.random().toString(36).substring(2, 6));
+    const prefix = generateSecureRandomHex(3);
+    const suffix = generateSecureRandomHex(2);
+    setApiKey(`valk_live_${prefix}...${suffix}`);
     alert("Mock API Key Rotated successfully!");
   };
 
-  const fetchStats = async (token: string) => {
+  const verifyAdminSession = async (token: string) => {
     try {
       const response = await fetch(`${ORCHESTRATOR_URL}/api/admin/stats`, {
         headers: {
           "Authorization": `Bearer ${token}`
         }
       });
-      if (response.ok) {
-        const data = await response.json();
-        setProjectCount(data.projectCount);
-      } else if (response.status === 401 || response.status === 403) {
+      if (response.status === 401 || response.status === 403) {
         router.push("/dashboard");
       }
     } catch (err) {
-      console.error("Error fetching admin stats:", err);
+      console.error("Error verifying admin session:", err);
     }
   };
 
   useEffect(() => {
-    const session = getSession();
+    const session = getUserSession();
     if (!session) {
       router.push("/login");
       return;
@@ -302,12 +281,9 @@ export default function AdminDashboard() {
 
     const token = localStorage.getItem("token");
     if (token) {
-      fetchStats(token);
-      fetchSettings(token);
-      fetchAdminLists(token);
-
-      const interval = setInterval(() => fetchStats(token), 5000);
-      return () => clearInterval(interval);
+      void verifyAdminSession(token);
+      void fetchSettings(token);
+      void fetchAdminLists(token);
     }
   }, [router]);
   const handleLogout = () => {
