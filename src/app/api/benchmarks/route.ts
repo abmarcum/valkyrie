@@ -40,8 +40,11 @@ export async function GET(request: Request) {
   const projectIds = runs.flatMap((r) => [r.projectAId, r.projectBId]);
   const projects = await prisma.project.findMany({
     where: { id: { in: projectIds } },
-    include: {
-      agentRun: true,
+    select: {
+      id: true,
+      agentRun: {
+        select: { status: true, costJson: true, verificationJson: true },
+      },
       _count: { select: { files: true } },
     },
   });
@@ -126,6 +129,34 @@ export async function POST(request: Request) {
       },
       { status: 400 }
     );
+  }
+
+  // Enforce tenant monthly USD budget before spawning two parallel Autopilot workflows
+  const tenant = await prisma.tenant.findUnique({
+    where: { id: auth.user.tenantId },
+    select: { monthlyBudgetUsd: true },
+  });
+  if (tenant?.monthlyBudgetUsd && tenant.monthlyBudgetUsd > 0) {
+    const monthStart = new Date();
+    monthStart.setDate(1);
+    monthStart.setHours(0, 0, 0, 0);
+    const tenantRuns = await prisma.agentRun.findMany({
+      where: { project: { tenantId: auth.user.tenantId }, updatedAt: { gte: monthStart } },
+      select: { costJson: true },
+      take: 500,
+    });
+    let monthlySpend = 0;
+    for (const r of tenantRuns) {
+      try {
+        monthlySpend += Number(JSON.parse(r.costJson).costUSD) || 0;
+      } catch {}
+    }
+    if (monthlySpend >= tenant.monthlyBudgetUsd) {
+      return NextResponse.json(
+        { error: `Tenant monthly budget cap ($${tenant.monthlyBudgetUsd.toFixed(2)}) reached.` },
+        { status: 402 }
+      );
+    }
   }
 
   const ts = Date.now();

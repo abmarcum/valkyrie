@@ -164,22 +164,25 @@ export default function ProjectRunPage() {
     [projectId]
   );
 
-  // Load architecture.md and openapi.yaml when visual tabs are selected
+  // Load architecture.md and openapi.yaml ONLY when the visual tab opens or that file's updatedAt changes
+  const archUpdatedAt = run?.files.find((f) => f.path === "docs/architecture.md")?.updatedAt || "";
+  const openApiUpdatedAt = run?.files.find((f) => f.path === "docs/openapi.yaml")?.updatedAt || "";
+
   useEffect(() => {
-    if (!projectId || !run) return;
-    if (workspaceTab === "diagrams" && run.files.some((f) => f.path === "docs/architecture.md")) {
-      fetch(`/api/projects/${encodeURIComponent(projectId)}/file?path=docs/architecture.md`)
-        .then((r) => (r.ok ? r.json() : null))
-        .then((d) => d && setArchMarkdown(d.content || ""))
-        .catch(() => {});
-    }
-    if (workspaceTab === "openapi" && run.files.some((f) => f.path === "docs/openapi.yaml")) {
-      fetch(`/api/projects/${encodeURIComponent(projectId)}/file?path=docs/openapi.yaml`)
-        .then((r) => (r.ok ? r.json() : null))
-        .then((d) => d && setOpenApiYaml(d.content || ""))
-        .catch(() => {});
-    }
-  }, [workspaceTab, projectId, run]);
+    if (!projectId || workspaceTab !== "diagrams" || !archUpdatedAt) return;
+    fetch(`/api/projects/${encodeURIComponent(projectId)}/file?path=docs/architecture.md`)
+      .then((r) => (r.ok ? r.json() : null))
+      .then((d) => d && setArchMarkdown(d.content || ""))
+      .catch(() => {});
+  }, [workspaceTab, projectId, archUpdatedAt]);
+
+  useEffect(() => {
+    if (!projectId || workspaceTab !== "openapi" || !openApiUpdatedAt) return;
+    fetch(`/api/projects/${encodeURIComponent(projectId)}/file?path=docs/openapi.yaml`)
+      .then((r) => (r.ok ? r.json() : null))
+      .then((d) => d && setOpenApiYaml(d.content || ""))
+      .catch(() => {});
+  }, [workspaceTab, projectId, openApiUpdatedAt]);
 
   useEffect(() => {
     (async () => {

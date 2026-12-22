@@ -8,9 +8,15 @@ export async function GET(request: Request) {
   if ("errorResponse" in auth) return auth.errorResponse;
 
   await ensureBootstrapData();
-  const [projectCount, runs, settings] = await Promise.all([
+  const [projectCount, runsCount, groupedStatuses, recentCostRuns, settings] = await Promise.all([
     prisma.project.count(),
-    prisma.agentRun.findMany({ select: { costJson: true, status: true } }),
+    prisma.agentRun.count(),
+    prisma.agentRun.groupBy({ by: ["status"], _count: { _all: true } }),
+    prisma.agentRun.findMany({
+      select: { costJson: true },
+      orderBy: { updatedAt: "desc" },
+      take: 1000,
+    }),
     loadSettings(),
   ]);
 
@@ -18,8 +24,11 @@ export async function GET(request: Request) {
   let totalTokens = 0;
   const statusCounts: Record<string, number> = {};
 
-  for (const r of runs) {
-    statusCounts[r.status] = (statusCounts[r.status] || 0) + 1;
+  for (const g of groupedStatuses) {
+    statusCounts[g.status] = g._count._all;
+  }
+
+  for (const r of recentCostRuns) {
     try {
       const c = JSON.parse(r.costJson || "{}");
       totalCostUSD += Number(c.costUSD) || 0;
@@ -31,7 +40,7 @@ export async function GET(request: Request) {
 
   return NextResponse.json({
     projectCount,
-    runsCount: runs.length,
+    runsCount,
     totalCostUSD: Number(totalCostUSD.toFixed(4)),
     totalTokens,
     statusCounts,

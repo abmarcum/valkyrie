@@ -1,7 +1,7 @@
 import { NextResponse } from "next/server";
 import { z } from "zod";
 import { prisma } from "@/lib/db";
-import { requireAuth } from "@/lib/auth";
+import { requireAuthOrApiToken } from "@/lib/auth";
 import { isValidProjectId } from "@/lib/codegen/path-safety";
 import { runSpecRevisionStep } from "@/workflows/steps";
 import { enforceRateLimit } from "@/lib/rate-limit";
@@ -14,7 +14,7 @@ export async function POST(
   request: Request,
   context: { params: Promise<{ id: string }> }
 ) {
-  const auth = requireAuth(request, ["admin", "developer", "user"]);
+  const auth = await requireAuthOrApiToken(request, ["admin", "developer", "user"]);
   if ("errorResponse" in auth) return auth.errorResponse;
 
   const limited = await enforceRateLimit(request, "revise-specs", 10, 60, auth.user.id);

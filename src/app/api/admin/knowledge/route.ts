@@ -28,7 +28,6 @@ export async function GET(request: Request) {
       title: true,
       category: true,
       tags: true,
-      content: true,
       updatedAt: true,
     },
   });

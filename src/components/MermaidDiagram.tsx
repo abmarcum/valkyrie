@@ -14,6 +14,14 @@ export function extractMermaidBlocks(markdown: string): string[] {
   return blocks;
 }
 
+export function sanitizeSvg(rawSvg: string): string {
+  return rawSvg
+    .replace(/<script[\s\S]*?<\/script>/gi, "")
+    .replace(/<foreignObject[\s\S]*?<\/foreignObject>/gi, "")
+    .replace(/\son[a-z]+\s*=\s*(?:"[^"]*"|'[^']*'|[^\s>]+)/gi, "")
+    .replace(/(?:xlink:)?href\s*=\s*["']\s*javascript:[^"']*["']/gi, "");
+}
+
 function SingleMermaidCanvas({ code, idx }: { code: string; idx: number }) {
   const reactId = useId().replace(/[^a-zA-Z0-9]/g, "");
   const [svg, setSvg] = useState<string>("");
@@ -32,7 +40,7 @@ function SingleMermaidCanvas({ code, idx }: { code: string; idx: number }) {
         });
         const rendered = await mermaid.render(`mmd_${reactId}_${idx}`, code);
         if (!cancelled) {
-          setSvg(rendered.svg);
+          setSvg(sanitizeSvg(rendered.svg));
           setError("");
         }
       } catch (err) {

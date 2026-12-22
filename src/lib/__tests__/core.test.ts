@@ -50,7 +50,7 @@ import { hashApiToken, signSessionToken, verifySessionToken } from "../auth";
 import { rankKnowledgeDocs } from "../knowledge";
 import { verifyGithubWebhookSignature } from "@/app/api/webhooks/github/route";
 import { parseOpenApiEndpoints } from "@/components/OpenApiExplorer";
-import { extractMermaidBlocks } from "@/components/MermaidDiagram";
+import { extractMermaidBlocks, sanitizeSvg } from "@/components/MermaidDiagram";
 import crypto from "crypto";
 
 describe("Security Vault & Crypto", () => {
@@ -486,5 +486,14 @@ paths:
     const md = "# Arch\n```mermaid\nflowchart TD\n  A --> B\n```\n";
     expect(extractMermaidBlocks(md)).toHaveLength(1);
     expect(hashApiToken("vk_live_abc")).toHaveLength(64);
+
+    const maliciousSvg =
+      '<svg onload="alert(1)"><script>evil()</script><foreignObject><div>x</div></foreignObject><a xlink:href="javascript:alert(2)">go</a><rect width="10" height="10"/></svg>';
+    const cleanSvg = sanitizeSvg(maliciousSvg);
+    expect(cleanSvg).not.toContain("<script>");
+    expect(cleanSvg).not.toContain("<foreignObject>");
+    expect(cleanSvg).not.toContain("onload=");
+    expect(cleanSvg).not.toContain("javascript:");
+    expect(cleanSvg).toContain("<rect");
   });
 });

@@ -1,6 +1,6 @@
 import { NextResponse } from "next/server";
 import { prisma } from "@/lib/db";
-import { requireAuth } from "@/lib/auth";
+import { requireAuthOrApiToken } from "@/lib/auth";
 import { isValidProjectId } from "@/lib/codegen/path-safety";
 import { loadSettings } from "@/lib/settings";
 import { loadAllProjectFiles, appendRunLog } from "@/lib/codegen/workspace-store";
@@ -12,7 +12,7 @@ export async function POST(
   request: Request,
   context: { params: Promise<{ id: string }> }
 ) {
-  const auth = requireAuth(request, ["admin", "developer", "user"]);
+  const auth = await requireAuthOrApiToken(request, ["admin", "developer", "user"]);
   if ("errorResponse" in auth) return auth.errorResponse;
 
   const limited = await enforceRateLimit(request, "verify-run", 10, 60, auth.user.id);

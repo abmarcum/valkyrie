@@ -1,13 +1,13 @@
 import { NextResponse } from "next/server";
 import { prisma } from "@/lib/db";
-import { requireAuth } from "@/lib/auth";
+import { requireAuthOrApiToken } from "@/lib/auth";
 import { isValidProjectId, normalizeVirtualPath } from "@/lib/codegen/path-safety";
 
 export async function GET(
   request: Request,
   context: { params: Promise<{ id: string }> }
 ) {
-  const auth = requireAuth(request);
+  const auth = await requireAuthOrApiToken(request);
   if ("errorResponse" in auth) return auth.errorResponse;
 
   const { id } = await context.params;

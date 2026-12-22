@@ -25,10 +25,19 @@ export async function deployWorkspacePreviewToVercel(params: {
     };
   }
 
-  const validFiles = params.files
-    .map((f) => ({ path: normalizeVirtualPath(f.path), content: f.content }))
-    .filter((f) => isValidFilePath(f.path) && !f.path.startsWith("docs/"))
-    .slice(0, 120);
+  const MAX_TOTAL_DEPLOY_BYTES = 4 * 1024 * 1024;
+  let totalBytes = 0;
+  const validFiles: Array<{ path: string; content: string }> = [];
+
+  for (const raw of params.files) {
+    if (validFiles.length >= 120) break;
+    const clean = normalizeVirtualPath(raw.path);
+    if (!isValidFilePath(clean) || clean.startsWith("docs/")) continue;
+    const size = Buffer.byteLength(raw.content, "utf-8");
+    if (totalBytes + size > MAX_TOTAL_DEPLOY_BYTES) continue;
+    totalBytes += size;
+    validFiles.push({ path: clean, content: raw.content });
+  }
 
   if (validFiles.length === 0) {
     return { success: false, message: "No deployable application files found in workspace." };

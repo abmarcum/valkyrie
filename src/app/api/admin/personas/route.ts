@@ -2,7 +2,7 @@ import { NextResponse } from "next/server";
 import { z } from "zod";
 import { prisma } from "@/lib/db";
 import { ensureBootstrapData, requireAuth } from "@/lib/auth";
-import { loadPersonaOverridesMap, PERSONAS } from "@/lib/personas";
+import { invalidatePersonaOverridesCache, loadPersonaOverridesMap, PERSONAS } from "@/lib/personas";
 
 const validPersonaIds = new Set(PERSONAS.map((p) => p.id));
 
@@ -19,7 +19,7 @@ export async function GET(request: Request) {
   if ("errorResponse" in auth) return auth.errorResponse;
 
   await ensureBootstrapData();
-  const overrides = await loadPersonaOverridesMap();
+  const overrides = await loadPersonaOverridesMap(true);
 
   return NextResponse.json(
     PERSONAS.map((p) => {
@@ -68,5 +68,6 @@ export async function PUT(request: Request) {
     },
   });
 
+  invalidatePersonaOverridesCache();
   return NextResponse.json({ success: true, override: saved });
 }

@@ -39,9 +39,20 @@ export async function PUT(
     return NextResponse.json({ error: "Invalid project ID." }, { status: 400 });
   }
 
-  const project = await prisma.project.findUnique({ where: { id } });
+  const project = await prisma.project.findUnique({
+    where: { id },
+    include: { agentRun: { select: { status: true } } },
+  });
   if (!project || (auth.user.role !== "admin" && project.tenantId !== auth.user.tenantId)) {
     return NextResponse.json({ error: "Project not found." }, { status: 404 });
+  }
+
+  const busyStatuses = new Set(["PLANNING", "GENERATING", "REVIEWING", "AUDITING", "VERIFYING", "DOCUMENTING"]);
+  if (project.agentRun && busyStatuses.has(project.agentRun.status)) {
+    return NextResponse.json(
+      { error: `Cannot edit DAG contract while workflow is in '${project.agentRun.status}'.` },
+      { status: 409 }
+    );
   }
 
   const raw = await request.json().catch(() => null);

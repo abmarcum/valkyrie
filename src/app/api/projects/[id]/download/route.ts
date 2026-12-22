@@ -1,15 +1,16 @@
 import { NextResponse } from "next/server";
 import { prisma } from "@/lib/db";
-import { requireAuth } from "@/lib/auth";
+import { requireAuthOrApiToken } from "@/lib/auth";
 import { isValidProjectId } from "@/lib/codegen/path-safety";
 import { loadAllProjectFiles } from "@/lib/codegen/workspace-store";
 import { createZipBuffer } from "@/lib/codegen/zip";
+import { recordAuditLog } from "@/lib/audit";
 
 export async function GET(
   request: Request,
   context: { params: Promise<{ id: string }> }
 ) {
-  const auth = requireAuth(request);
+  const auth = await requireAuthOrApiToken(request);
   if ("errorResponse" in auth) return auth.errorResponse;
 
   const { id } = await context.params;
@@ -30,6 +31,16 @@ export async function GET(
   const zipBuffer = createZipBuffer(
     files.map((f) => ({ name: f.path, content: f.content }))
   );
+
+  await recordAuditLog({
+    actorId: auth.user.id,
+    actorEmail: auth.user.email,
+    action: "EXPORT_ZIP",
+    resourceType: "project",
+    resourceId: id,
+    metadata: { fileCount: files.length, zipBytes: zipBuffer.length },
+    request,
+  });
 
   const safeSlug =
     project.name

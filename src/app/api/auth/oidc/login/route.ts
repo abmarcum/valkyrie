@@ -1,11 +1,26 @@
 import crypto from "crypto";
 import { NextResponse } from "next/server";
 import { isOidcConfigured } from "@/lib/auth";
+import { enforceRateLimit } from "@/lib/rate-limit";
+
+function isSafeOidcEndpoint(rawUrl: string | undefined): rawUrl is string {
+  if (!rawUrl) return false;
+  try {
+    const parsed = new URL(rawUrl);
+    if (parsed.protocol === "https:") return true;
+    return process.env.NODE_ENV !== "production" && parsed.hostname === "localhost";
+  } catch {
+    return false;
+  }
+}
 
 /**
  * Initiates Enterprise OIDC SSO (Okta, Microsoft Entra ID, Google Workspace) with PKCE & CSRF state cookie.
  */
 export async function GET(request: Request) {
+  const limited = await enforceRateLimit(request, "oidc-login", 20, 60);
+  if (limited) return limited;
+
   if (!isOidcConfigured()) {
     return NextResponse.json(
       { error: "Enterprise OIDC SSO is not configured on this deployment." },
@@ -14,6 +29,10 @@ export async function GET(request: Request) {
   }
 
   const issuer = process.env.OIDC_ISSUER_URL!.replace(/\/+$/, "");
+  if (!isSafeOidcEndpoint(issuer)) {
+    return NextResponse.json({ error: "OIDC_ISSUER_URL must use HTTPS." }, { status: 500 });
+  }
+
   const clientId = process.env.OIDC_CLIENT_ID!;
   const origin = new URL(request.url).origin;
   const redirectUri = `${origin}/api/auth/oidc/callback`;
@@ -26,8 +45,8 @@ export async function GET(request: Request) {
       return NextResponse.json({ error: "Failed to fetch OIDC discovery document." }, { status: 502 });
     }
     const discovery = (await discoveryRes.json()) as { authorization_endpoint?: string };
-    if (!discovery.authorization_endpoint) {
-      return NextResponse.json({ error: "Invalid OIDC discovery configuration." }, { status: 502 });
+    if (!isSafeOidcEndpoint(discovery.authorization_endpoint)) {
+      return NextResponse.json({ error: "Invalid OIDC authorization endpoint." }, { status: 502 });
     }
 
     const state = crypto.randomBytes(24).toString("hex");

@@ -8,14 +8,39 @@ import {
   signSessionToken,
   type UserRole,
 } from "@/lib/auth";
+import { safeCompareSecret } from "@/lib/crypto";
 import { recordAuditLog } from "@/lib/audit";
+import { enforceRateLimit } from "@/lib/rate-limit";
+
+function isSafeOidcEndpoint(rawUrl: string | undefined): rawUrl is string {
+  if (!rawUrl) return false;
+  try {
+    const parsed = new URL(rawUrl);
+    if (parsed.protocol === "https:") return true;
+    return process.env.NODE_ENV !== "production" && parsed.hostname === "localhost";
+  } catch {
+    return false;
+  }
+}
 
 export async function GET(request: Request) {
+  const limited = await enforceRateLimit(request, "oidc-callback", 20, 60);
+  if (limited) return limited;
+
   const url = new URL(request.url);
   const origin = url.origin;
+  const isProd = process.env.NODE_ENV === "production";
+  const secure = isProd ? "; Secure" : "";
+  const clearStateCookie = `valkyrie_oidc_state=; Path=/api/auth/oidc; HttpOnly; SameSite=Lax; Max-Age=0${secure}`;
+
+  const failRedirect = (reason: string) => {
+    const res = NextResponse.redirect(`${origin}/login?error=${encodeURIComponent(reason)}`);
+    res.headers.append("Set-Cookie", clearStateCookie);
+    return res;
+  };
 
   if (!isOidcConfigured()) {
-    return NextResponse.redirect(`${origin}/login?error=oidc_not_configured`);
+    return failRedirect("oidc_not_configured");
   }
 
   const code = url.searchParams.get("code");
@@ -24,7 +49,7 @@ export async function GET(request: Request) {
   const rawStateCookie = cookies.valkyrie_oidc_state;
 
   if (!code || !returnedState || !rawStateCookie) {
-    return NextResponse.redirect(`${origin}/login?error=invalid_oidc_state`);
+    return failRedirect("invalid_oidc_state");
   }
 
   let savedState = "";
@@ -34,14 +59,18 @@ export async function GET(request: Request) {
     savedState = parsed.state || "";
     codeVerifier = parsed.codeVerifier || "";
   } catch {
-    return NextResponse.redirect(`${origin}/login?error=invalid_oidc_state`);
+    return failRedirect("invalid_oidc_state");
   }
 
-  if (!savedState || savedState !== returnedState) {
-    return NextResponse.redirect(`${origin}/login?error=csrf_state_mismatch`);
+  if (!savedState || !safeCompareSecret(savedState, returnedState)) {
+    return failRedirect("csrf_state_mismatch");
   }
 
   const issuer = process.env.OIDC_ISSUER_URL!.replace(/\/+$/, "");
+  if (!isSafeOidcEndpoint(issuer)) {
+    return failRedirect("invalid_oidc_issuer");
+  }
+
   const clientId = process.env.OIDC_CLIENT_ID!;
   const clientSecret = process.env.OIDC_CLIENT_SECRET!;
   const redirectUri = `${origin}/api/auth/oidc/callback`;
@@ -55,8 +84,8 @@ export async function GET(request: Request) {
       token_endpoint?: string;
       userinfo_endpoint?: string;
     };
-    if (!discovery.token_endpoint || !discovery.userinfo_endpoint) {
-      return NextResponse.redirect(`${origin}/login?error=oidc_discovery_error`);
+    if (!isSafeOidcEndpoint(discovery.token_endpoint) || !isSafeOidcEndpoint(discovery.userinfo_endpoint)) {
+      return failRedirect("oidc_discovery_error");
     }
 
     const tokenRes = await fetch(discovery.token_endpoint, {
@@ -74,11 +103,11 @@ export async function GET(request: Request) {
     });
 
     if (!tokenRes.ok) {
-      return NextResponse.redirect(`${origin}/login?error=oidc_token_exchange_failed`);
+      return failRedirect("oidc_token_exchange_failed");
     }
     const tokenData = (await tokenRes.json()) as { access_token?: string };
     if (!tokenData.access_token) {
-      return NextResponse.redirect(`${origin}/login?error=oidc_missing_access_token`);
+      return failRedirect("oidc_missing_access_token");
     }
 
     const userInfoRes = await fetch(discovery.userinfo_endpoint, {
@@ -86,12 +115,37 @@ export async function GET(request: Request) {
       signal: AbortSignal.timeout(10_000),
     });
     if (!userInfoRes.ok) {
-      return NextResponse.redirect(`${origin}/login?error=oidc_userinfo_failed`);
+      return failRedirect("oidc_userinfo_failed");
     }
-    const profile = (await userInfoRes.json()) as { email?: string; name?: string };
+    const profile = (await userInfoRes.json()) as {
+      email?: string;
+      email_verified?: boolean;
+      name?: string;
+    };
+
+    // Security: Reject unverified emails to prevent OIDC account takeover
+    if (profile.email_verified === false) {
+      return failRedirect("oidc_email_not_verified");
+    }
+
     const email = profile.email?.trim().toLowerCase();
-    if (!email) {
-      return NextResponse.redirect(`${origin}/login?error=oidc_no_email`);
+    if (!email || !email.includes("@")) {
+      return failRedirect("oidc_no_email");
+    }
+
+    // Optional allowed domain restriction (OIDC_ALLOWED_DOMAINS="acme.com,corp.acme.com")
+    const allowedDomainsRaw = process.env.OIDC_ALLOWED_DOMAINS?.trim();
+    if (allowedDomainsRaw) {
+      const allowedDomains = new Set(
+        allowedDomainsRaw
+          .split(",")
+          .map((d) => d.trim().toLowerCase())
+          .filter(Boolean)
+      );
+      const emailDomain = email.split("@")[1] || "";
+      if (!allowedDomains.has(emailDomain)) {
+        return failRedirect("oidc_domain_not_allowed");
+      }
     }
 
     let user = await prisma.user.findUnique({ where: { email } });
@@ -129,13 +183,10 @@ export async function GET(request: Request) {
 
     const response = NextResponse.redirect(`${origin}/dashboard`);
     response.headers.append("Set-Cookie", buildSessionCookie(token, 86400));
-    response.headers.append(
-      "Set-Cookie",
-      `valkyrie_oidc_state=; Path=/api/auth/oidc; HttpOnly; SameSite=Lax; Max-Age=0`
-    );
+    response.headers.append("Set-Cookie", clearStateCookie);
     return response;
   } catch (err) {
     console.error("[OIDC Callback] Error:", err);
-    return NextResponse.redirect(`${origin}/login?error=oidc_callback_error`);
+    return failRedirect("oidc_callback_error");
   }
 }

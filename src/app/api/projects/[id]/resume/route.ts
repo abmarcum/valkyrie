@@ -3,6 +3,7 @@ import { z } from "zod";
 import { start } from "workflow/api";
 import { prisma } from "@/lib/db";
 import { requireAuthOrApiToken } from "@/lib/auth";
+import { loadSettings } from "@/lib/settings";
 import { isValidProjectId } from "@/lib/codegen/path-safety";
 import { resumeEnterpriseAppWorkflow } from "@/workflows/resume-app";
 import { enforceRateLimit } from "@/lib/rate-limit";
@@ -29,7 +30,10 @@ export async function POST(
     return NextResponse.json({ error: "Invalid project ID." }, { status: 400 });
   }
 
-  const project = await prisma.project.findUnique({ where: { id }, select: { tenantId: true } });
+  const project = await prisma.project.findUnique({
+    where: { id },
+    select: { tenantId: true, budgetUsd: true },
+  });
   if (!project || (auth.user.role !== "admin" && project.tenantId !== auth.user.tenantId)) {
     return NextResponse.json({ error: "Project not found." }, { status: 404 });
   }
@@ -41,6 +45,16 @@ export async function POST(
   }
 
   if (typeof parsed.data.newBudgetUsd === "number") {
+    const settings = await loadSettings();
+    const maxNonAdminBudget = Math.max(project.budgetUsd ?? 0, settings.defaultRunBudgetUsd);
+    if (auth.user.role !== "admin" && parsed.data.newBudgetUsd > maxNonAdminBudget) {
+      return NextResponse.json(
+        {
+          error: `Only admins can raise run budget above $${maxNonAdminBudget.toFixed(2)}.`,
+        },
+        { status: 403 }
+      );
+    }
     await prisma.project.update({
       where: { id },
       data: { budgetUsd: parsed.data.newBudgetUsd },

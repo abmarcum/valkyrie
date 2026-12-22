@@ -582,7 +582,20 @@ export function getPersona(idOrName: string): PersonaSpec {
   };
 }
 
-export async function loadPersonaOverridesMap(): Promise<Map<string, PersonaOverrideRecord>> {
+const PERSONA_CACHE_TTL_MS = 10_000;
+let personaOverridesCache: { expiresAt: number; map: Map<string, PersonaOverrideRecord> } | null = null;
+
+export function invalidatePersonaOverridesCache(): void {
+  personaOverridesCache = null;
+}
+
+export async function loadPersonaOverridesMap(
+  bypassCache: boolean = false
+): Promise<Map<string, PersonaOverrideRecord>> {
+  if (!bypassCache && personaOverridesCache && personaOverridesCache.expiresAt > Date.now()) {
+    return new Map(personaOverridesCache.map);
+  }
+
   const map = new Map<string, PersonaOverrideRecord>();
   try {
     const rows = await prisma.personaOverride.findMany();
@@ -595,10 +608,11 @@ export async function loadPersonaOverridesMap(): Promise<Map<string, PersonaOver
         enabled: r.enabled,
       });
     }
+    personaOverridesCache = { expiresAt: Date.now() + PERSONA_CACHE_TTL_MS, map };
   } catch {
     // Graceful fallback if DB table isn't migrated yet
   }
-  return map;
+  return new Map(map);
 }
 
 export function buildPersonaSystemPrompt(
