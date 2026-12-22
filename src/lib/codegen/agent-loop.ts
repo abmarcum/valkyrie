@@ -9,6 +9,7 @@ import { extractJsonBlock } from "./path-safety";
 import { runStaticSecurityScan } from "./security-scan";
 import {
   appendRunLog,
+  appendRunLogs,
   applySurgicalEditInDb,
   getProjectFile,
   isRunCancelled,
@@ -272,10 +273,16 @@ export async function runDbAgentLoop(params: {
       const toolResults: Array<{ toolCallId: string; name: string; content: string; isError?: boolean }> = [];
 
       if (allReadOnly) {
+        await appendRunLogs(
+          projectId,
+          response.toolCalls.map((tc) => ({
+            agent: agentName,
+            message: `[Tool ${turn}/${maxTurns}] ${tc.name}(${String(tc.input?.path || "")})`,
+            type: "info" as const,
+          }))
+        );
         const parallelResults = await Promise.all(
           response.toolCalls.map(async (tc) => {
-            const hint = String(tc.input?.path || "");
-            await appendRunLog(projectId, agentName, `[Tool ${turn}/${maxTurns}] ${tc.name}(${hint})`, "info");
             const execRes = await executeWorkspaceTool(projectId, agentName, tc.name, tc.input);
             return {
               toolCallId: tc.id,

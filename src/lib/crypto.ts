@@ -4,13 +4,45 @@ const ENC_PREFIX = "enc:v1:";
 const SCRYPT_PREFIX = "scrypt:v1:";
 const KEY_SALT = "valkyrie-vault-aes256gcm-v2";
 
-function deriveVaultKey(secretSeed?: string): Buffer {
+// Precomputed valid scrypt hash used to equalize login timing when a user does not exist
+export const DUMMY_PASSWORD_HASH =
+  "scrypt:v1:00000000000000000000000000000000:" + "0".repeat(128);
+
+// Cache derived 32-byte AES keys by SHA-256 fingerprint of seed so scryptSync doesn't stall the event loop
+const derivedKeyCache = new Map<string, Buffer>();
+const MAX_CACHED_KEYS = 8;
+
+function resolveVaultMaterial(secretSeed?: string): string {
   const material =
     secretSeed ||
     process.env.VALKYRIE_ENCRYPTION_KEY ||
     process.env.JWT_SECRET ||
-    "valkyrie_dev_vault_key_change_in_production";
-  return crypto.scryptSync(material, KEY_SALT, 32);
+    "";
+
+  if (!material) {
+    if (process.env.NODE_ENV === "production") {
+      throw new Error(
+        "CRITICAL SECURITY ERROR: VALKYRIE_ENCRYPTION_KEY (or JWT_SECRET) must be configured in production."
+      );
+    }
+    return "valkyrie_dev_vault_key_change_in_production";
+  }
+  return material;
+}
+
+function deriveVaultKey(secretSeed?: string): Buffer {
+  const material = resolveVaultMaterial(secretSeed);
+  const fingerprint = crypto.createHash("sha256").update(material).digest("hex");
+  const cached = derivedKeyCache.get(fingerprint);
+  if (cached) return cached;
+
+  const derived = crypto.scryptSync(material, KEY_SALT, 32);
+  if (derivedKeyCache.size >= MAX_CACHED_KEYS) {
+    const oldest = derivedKeyCache.keys().next().value;
+    if (oldest) derivedKeyCache.delete(oldest);
+  }
+  derivedKeyCache.set(fingerprint, derived);
+  return derived;
 }
 
 export function encryptSecret(plaintext: string, secretSeed?: string): string {
@@ -61,8 +93,8 @@ export function isMaskedApiKey(value: string, existing: string): boolean {
 }
 
 export function hashPassword(password: string): string {
-  if (!password || password.length < 6) {
-    throw new Error("Password must be at least 6 characters long.");
+  if (!password || password.length < 8) {
+    throw new Error("Password must be at least 8 characters long.");
   }
   const salt = crypto.randomBytes(16).toString("hex");
   const derived = crypto.scryptSync(password, salt, 64).toString("hex");

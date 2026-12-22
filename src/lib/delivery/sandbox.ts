@@ -1,4 +1,5 @@
 import { Sandbox } from "@vercel/sandbox";
+import { isValidFilePath, normalizeVirtualPath } from "../codegen/path-safety";
 
 export interface SandboxVerificationResult {
   executed: boolean;
@@ -110,10 +111,15 @@ export async function runSandboxVerification(params: {
     sandbox = await Sandbox.create({
       timeout: 180_000,
       resources: { vcpus: 2 },
+      env: {
+        CI: "true",
+        NODE_ENV: "test",
+      },
     });
 
     const writableFiles = params.files
-      .filter((f) => !f.path.startsWith("docs/"))
+      .map((f) => ({ path: normalizeVirtualPath(f.path), content: f.content }))
+      .filter((f) => !f.path.startsWith("docs/") && isValidFilePath(f.path))
       .map((f) => ({
         path: f.path,
         content: Buffer.from(f.content, "utf-8"),

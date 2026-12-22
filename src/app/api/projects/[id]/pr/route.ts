@@ -7,6 +7,7 @@ import { loadSettings } from "@/lib/settings";
 import { appendRunLog, loadAllProjectFiles } from "@/lib/codegen/workspace-store";
 import { buildVerificationScorecard } from "@/lib/codegen/security-scan";
 import { pushFilesAndCreatePr } from "@/lib/delivery/github-api";
+import { enforceRateLimit } from "@/lib/rate-limit";
 
 const schema = z.object({
   repoUrl: z.string().trim().max(300).optional(),
@@ -19,6 +20,9 @@ export async function POST(
 ) {
   const auth = requireAuth(request, ["admin", "developer", "user"]);
   if ("errorResponse" in auth) return auth.errorResponse;
+
+  const limited = await enforceRateLimit(request, "create-pr", 10, 60, auth.user.id);
+  if (limited) return limited;
 
   const { id } = await context.params;
   if (!isValidProjectId(id)) {

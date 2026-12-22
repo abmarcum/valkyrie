@@ -2,6 +2,7 @@ import jwt from "jsonwebtoken";
 import { NextResponse } from "next/server";
 import { prisma } from "./db";
 import { hashPassword } from "./crypto";
+import { verifySameOrigin } from "./rate-limit";
 
 export type UserRole = "admin" | "developer" | "user" | "viewer";
 
@@ -18,7 +19,16 @@ export const SESSION_COOKIE_NAME = "valkyrie_session";
 export const VALID_ROLES = new Set<UserRole>(["admin", "developer", "user", "viewer"]);
 
 function getJwtSecret(): string {
-  return process.env.JWT_SECRET || "valkyrie_dev_jwt_secret_change_in_production";
+  const secret = process.env.JWT_SECRET?.trim();
+  if (!secret) {
+    if (process.env.NODE_ENV === "production") {
+      throw new Error(
+        "CRITICAL SECURITY ERROR: JWT_SECRET environment variable must be set in production."
+      );
+    }
+    return "valkyrie_dev_jwt_secret_change_in_production";
+  }
+  return secret;
 }
 
 export function signSessionToken(user: SessionUser, expiresIn: string = "24h"): string {
@@ -32,14 +42,16 @@ export function signSessionToken(user: SessionUser, expiresIn: string = "24h"): 
       tenantId: user.tenantId,
     },
     getJwtSecret(),
-    { expiresIn: expiresIn as jwt.SignOptions["expiresIn"] }
+    { algorithm: "HS256", expiresIn: expiresIn as jwt.SignOptions["expiresIn"] }
   );
 }
 
 export function verifySessionToken(token: string): SessionUser | null {
   if (!token) return null;
   try {
-    const decoded = jwt.verify(token, getJwtSecret()) as Record<string, unknown>;
+    const decoded = jwt.verify(token, getJwtSecret(), {
+      algorithms: ["HS256"],
+    }) as Record<string, unknown>;
     if (typeof decoded.id !== "string" || typeof decoded.role !== "string") {
       return null;
     }
@@ -104,6 +116,11 @@ export function requireAuth(
   request: Request,
   allowedRoles?: UserRole[]
 ): { user: SessionUser } | { errorResponse: NextResponse } {
+  const csrfError = verifySameOrigin(request);
+  if (csrfError) {
+    return { errorResponse: csrfError };
+  }
+
   const user = getSessionFromRequest(request);
   if (!user) {
     return {
@@ -124,15 +141,22 @@ export function requireAuth(
   return { user };
 }
 
+/**
+ * Quick login defaults to FALSE in production (must explicitly set ENABLE_QUICK_LOGIN=true),
+ * and defaults to TRUE in local development for zero-friction onboarding.
+ */
 export function isQuickLoginEnabled(): boolean {
-  const raw = (process.env.ENABLE_QUICK_LOGIN ?? "true").trim().toLowerCase();
-  return raw !== "false" && raw !== "0";
+  const explicit = process.env.ENABLE_QUICK_LOGIN?.trim().toLowerCase();
+  if (explicit === "true" || explicit === "1") return true;
+  if (explicit === "false" || explicit === "0") return false;
+  return process.env.NODE_ENV !== "production";
 }
 
 let bootstrapPromise: Promise<void> | null = null;
 
 /**
- * Idempotently seeds the default tenant, system settings row, and bootstrap admin account.
+ * Idempotently seeds default tenant, system settings row, and bootstrap admin account.
+ * In production, ADMIN_PASSWORD must be configured to seed the initial admin password.
  */
 export async function ensureBootstrapData(): Promise<void> {
   if (!bootstrapPromise) {
@@ -175,13 +199,18 @@ export async function ensureBootstrapData(): Promise<void> {
       const adminEmail = (process.env.ADMIN_EMAIL || "admin@valkyrie.app").trim().toLowerCase();
       const existingAdmin = await prisma.user.findUnique({ where: { email: adminEmail } });
       if (!existingAdmin) {
-        const defaultPass = process.env.ADMIN_PASSWORD || "valkyrie-admin";
+        const configuredPass = process.env.ADMIN_PASSWORD?.trim();
+        const passwordHash = configuredPass
+          ? hashPassword(configuredPass)
+          : process.env.NODE_ENV !== "production"
+            ? hashPassword("valkyrie-admin-dev")
+            : null;
         await prisma.user.create({
           data: {
             id: "admin",
             email: adminEmail,
             name: "Valkyrie Admin",
-            passwordHash: hashPassword(defaultPass),
+            passwordHash,
             role: "admin",
             tenantId: "acme-corp",
           },

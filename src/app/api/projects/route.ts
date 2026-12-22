@@ -5,10 +5,11 @@ import { prisma } from "@/lib/db";
 import { ensureBootstrapData, requireAuth } from "@/lib/auth";
 import { loadSettings } from "@/lib/settings";
 import { generateEnterpriseAppWorkflow } from "@/workflows/generate-app";
-import { importGithubRepository } from "@/lib/delivery/github-api";
+import { extractGithubRepoPath, importGithubRepository } from "@/lib/delivery/github-api";
 import { buildVerificationScorecard } from "@/lib/codegen/security-scan";
 import { extractPublicSignatures, inferFileRole } from "@/lib/codegen/contracts";
-import { upsertProjectFile } from "@/lib/codegen/workspace-store";
+import { bulkInsertProjectFiles } from "@/lib/codegen/workspace-store";
+import { enforceRateLimit } from "@/lib/rate-limit";
 
 const architectureInputSchema = z
   .object({
@@ -59,7 +60,17 @@ export async function GET(request: Request) {
   const projects = await prisma.project.findMany({
     where,
     orderBy: { createdAt: "desc" },
-    include: {
+    take: 100,
+    select: {
+      id: true,
+      name: true,
+      inputMode: true,
+      programmingLanguage: true,
+      deployTarget: true,
+      dbPlatform: true,
+      projectScope: true,
+      prUrl: true,
+      createdAt: true,
       agentRun: {
         select: { status: true, costJson: true, updatedAt: true },
       },
@@ -81,7 +92,7 @@ export async function GET(request: Request) {
         id: p.id,
         name: p.name,
         inputMode: p.inputMode,
-        description: p.description,
+        description: "",
         language: p.programmingLanguage,
         cloud: p.deployTarget,
         dbPlatform: p.dbPlatform,
@@ -100,6 +111,9 @@ export async function POST(request: Request) {
   const auth = requireAuth(request, ["admin", "developer", "user"]);
   if ("errorResponse" in auth) return auth.errorResponse;
 
+  const limited = await enforceRateLimit(request, "create-project", 15, 60, auth.user.id);
+  if (limited) return limited;
+
   await ensureBootstrapData();
   const raw = await request.json().catch(() => null);
   const parsed = createProjectSchema.safeParse(raw);
@@ -111,6 +125,18 @@ export async function POST(request: Request) {
   }
 
   const data = parsed.data;
+  if (data.vcsRepoUrl && !extractGithubRepoPath(data.vcsRepoUrl)) {
+    return NextResponse.json(
+      { error: "Invalid vcsRepoUrl. Expected https://github.com/owner/repo" },
+      { status: 400 }
+    );
+  }
+  if (data.importRepoUrl && !extractGithubRepoPath(data.importRepoUrl)) {
+    return NextResponse.json(
+      { error: "Invalid importRepoUrl. Expected https://github.com/owner/repo" },
+      { status: 400 }
+    );
+  }
   const settings = await loadSettings();
   const effectiveTenantId =
     auth.user.role === "admin" && data.tenantId ? data.tenantId : auth.user.tenantId;
@@ -168,23 +194,21 @@ export async function POST(request: Request) {
         },
       });
 
-      for (const f of imported.files) {
-        await upsertProjectFile({
-          projectId,
-          filePath: f.path,
-          content: f.content,
-          agent: "Repo Importer",
-          reason: "Imported from GitHub",
-          role: inferFileRole(f.path),
-        });
-      }
-      await upsertProjectFile({
+      await bulkInsertProjectFiles({
         projectId,
-        filePath: "docs/imported_context.md",
-        content: indexDoc,
         agent: "Repo Importer",
-        reason: "Public signature index",
-        role: "docs",
+        files: [
+          ...imported.files.map((f) => ({
+            path: f.path,
+            content: f.content,
+            role: inferFileRole(f.path),
+          })),
+          {
+            path: "docs/imported_context.md",
+            content: indexDoc,
+            role: "docs" as const,
+          },
+        ],
       });
 
       return NextResponse.json({ projectId, status: "ACTIVE" }, { status: 201 });
@@ -252,7 +276,7 @@ export async function POST(request: Request) {
   } catch (err) {
     console.error("[CreateProject] Error:", err);
     return NextResponse.json(
-      { error: err instanceof Error ? err.message : "Failed to create project run." },
+      { error: "Failed to create project run." },
       { status: 500 }
     );
   }

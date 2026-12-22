@@ -4,6 +4,7 @@ import { prisma } from "@/lib/db";
 import { requireAuth } from "@/lib/auth";
 import { isValidProjectId } from "@/lib/codegen/path-safety";
 import { appendRunLog } from "@/lib/codegen/workspace-store";
+import { enforceRateLimit } from "@/lib/rate-limit";
 
 export async function POST(
   request: Request,
@@ -12,6 +13,9 @@ export async function POST(
   const auth = requireAuth(request, ["admin", "developer", "user"]);
   if ("errorResponse" in auth) return auth.errorResponse;
 
+  const limited = await enforceRateLimit(request, "approve-run", 15, 60, auth.user.id);
+  if (limited) return limited;
+
   const { id } = await context.params;
   if (!isValidProjectId(id)) {
     return NextResponse.json({ error: "Invalid project ID." }, { status: 400 });
@@ -19,26 +23,42 @@ export async function POST(
 
   const project = await prisma.project.findUnique({
     where: { id },
-    include: { agentRun: true },
+    select: { tenantId: true },
   });
   if (!project || (auth.user.role !== "admin" && project.tenantId !== auth.user.tenantId)) {
     return NextResponse.json({ error: "Project not found." }, { status: 404 });
   }
-  if (project.agentRun?.status !== "AWAITING_APPROVAL") {
+
+  // Atomic compare-and-swap prevents duplicate hook resumes from rapid double-clicks
+  const claimed = await prisma.agentRun.updateMany({
+    where: { projectId: id, status: "AWAITING_APPROVAL" },
+    data: { status: "GENERATING" },
+  });
+  if (claimed.count === 0) {
     return NextResponse.json(
-      { error: `Project is currently in status '${project.agentRun?.status}', not AWAITING_APPROVAL.` },
+      { error: "Project is not currently awaiting approval." },
       { status: 409 }
     );
   }
 
   try {
-    await appendRunLog(id, "System", `Architecture approved by ${auth.user.username}. Resuming durable workflow...`, "info", "GENERATING");
+    await appendRunLog(
+      id,
+      "System",
+      `Architecture approved by ${auth.user.username}. Resuming durable workflow...`,
+      "info"
+    );
     await resumeHook(`approval:${id}`, { action: "approve" });
     return NextResponse.json({ success: true, status: "GENERATING" });
   } catch (err) {
     console.error("[ApproveRun] Error resuming hook:", err);
+    // Revert status if hook resume failed
+    await prisma.agentRun.updateMany({
+      where: { projectId: id, status: "GENERATING" },
+      data: { status: "AWAITING_APPROVAL" },
+    });
     return NextResponse.json(
-      { error: err instanceof Error ? err.message : "Failed to resume workflow approval hook." },
+      { error: "Failed to resume workflow approval hook." },
       { status: 500 }
     );
   }

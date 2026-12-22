@@ -16,6 +16,12 @@ export interface ResolvedSettings {
 }
 
 const VALID_PROVIDERS = new Set(["anthropic", "google", "openai"]);
+const SETTINGS_CACHE_TTL_MS = 5_000;
+let settingsCache: { expiresAt: number; value: ResolvedSettings } | null = null;
+
+export function invalidateSettingsCache(): void {
+  settingsCache = null;
+}
 
 export function normalizeProvider(provider: string | undefined): "anthropic" | "google" | "openai" {
   const p = (provider || "anthropic").toLowerCase().trim();
@@ -34,7 +40,11 @@ function safeDecrypt(val: string | null | undefined): string {
   }
 }
 
-export async function loadSettings(): Promise<ResolvedSettings> {
+export async function loadSettings(bypassCache: boolean = false): Promise<ResolvedSettings> {
+  if (!bypassCache && settingsCache && settingsCache.expiresAt > Date.now()) {
+    return { ...settingsCache.value, fallbackProviders: [...settingsCache.value.fallbackProviders] };
+  }
+
   const row = await prisma.systemSetting.findUnique({ where: { id: "global" } }).catch(() => null);
 
   let fallbackProviders = ["google", "openai", "anthropic"];
@@ -60,7 +70,7 @@ export async function loadSettings(): Promise<ResolvedSettings> {
     storedEncryptedValues.length === 0 ||
     storedEncryptedValues.every((v) => isEncryptedSecret(v));
 
-  return {
+  const resolved: ResolvedSettings = {
     selectedProvider: normalizeProvider(row?.selectedProvider),
     selectedModel: row?.selectedModel || "claude-sonnet-4-5-20250929",
     anthropicApiKey: safeDecrypt(row?.anthropicApiKeyEnc) || process.env.ANTHROPIC_API_KEY || "",
@@ -79,6 +89,9 @@ export async function loadSettings(): Promise<ResolvedSettings> {
     sandboxImage: row?.sandboxImage || process.env.VERCEL_SANDBOX_IMAGE || "",
     keysEncrypted,
   };
+
+  settingsCache = { expiresAt: Date.now() + SETTINGS_CACHE_TTL_MS, value: resolved };
+  return { ...resolved, fallbackProviders: [...resolved.fallbackProviders] };
 }
 
 export async function saveSettingsUpdate(input: {
@@ -93,7 +106,7 @@ export async function saveSettingsUpdate(input: {
   sandboxEnabled?: boolean;
   sandboxImage?: string;
 }): Promise<ResolvedSettings> {
-  const current = await loadSettings();
+  const current = await loadSettings(true);
   const row = await prisma.systemSetting.findUnique({ where: { id: "global" } }).catch(() => null);
 
   const resolveKeyEnc = (incoming: string | undefined, existingPlain: string, existingEnc: string): string => {
@@ -114,6 +127,11 @@ export async function saveSettingsUpdate(input: {
       ? input.defaultRunBudgetUsd
       : current.defaultRunBudgetUsd;
 
+  const cleanSandboxImage =
+    typeof input.sandboxImage === "string"
+      ? input.sandboxImage.trim().replace(/[^\w./:@-]/g, "")
+      : current.sandboxImage;
+
   await prisma.systemSetting.upsert({
     where: { id: "global" },
     update: {
@@ -126,7 +144,7 @@ export async function saveSettingsUpdate(input: {
       fallbackProviders: JSON.stringify(nextFallbacks),
       defaultRunBudgetUsd: nextBudget,
       sandboxEnabled: typeof input.sandboxEnabled === "boolean" ? input.sandboxEnabled : current.sandboxEnabled,
-      sandboxImage: typeof input.sandboxImage === "string" ? input.sandboxImage.trim() : current.sandboxImage,
+      sandboxImage: cleanSandboxImage,
     },
     create: {
       id: "global",
@@ -139,11 +157,12 @@ export async function saveSettingsUpdate(input: {
       fallbackProviders: JSON.stringify(nextFallbacks),
       defaultRunBudgetUsd: nextBudget,
       sandboxEnabled: typeof input.sandboxEnabled === "boolean" ? input.sandboxEnabled : current.sandboxEnabled,
-      sandboxImage: typeof input.sandboxImage === "string" ? input.sandboxImage.trim() : current.sandboxImage,
+      sandboxImage: cleanSandboxImage,
     },
   });
 
-  return loadSettings();
+  invalidateSettingsCache();
+  return loadSettings(true);
 }
 
 export function serializePublicSettings(settings: ResolvedSettings) {

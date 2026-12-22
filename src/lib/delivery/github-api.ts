@@ -70,6 +70,9 @@ export async function pushFilesAndCreatePr(params: {
       message: "GitHub token is not configured. Set GITHUB_TOKEN or configure it in /admin.",
     };
   }
+  if (!/^[a-zA-Z0-9/_.-]{1,120}$/.test(params.branchName) || params.branchName.includes("..")) {
+    return { success: false, message: "Invalid target branch name." };
+  }
   if (params.files.length === 0) {
     return { success: false, message: "No workspace files available to push." };
   }

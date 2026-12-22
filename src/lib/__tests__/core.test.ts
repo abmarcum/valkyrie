@@ -32,6 +32,8 @@ import {
 import { resolveFailoverChain, selectModelForTier } from "../codegen/llm";
 import { extractGithubRepoPath } from "../delivery/github-api";
 import { formatEnterpriseSpecification } from "../personas";
+import { verifySameOrigin } from "../rate-limit";
+import { signSessionToken, verifySessionToken } from "../auth";
 
 describe("Security Vault & Crypto", () => {
   it("encrypts and decrypts secrets using AES-256-GCM", () => {
@@ -219,5 +221,83 @@ describe("LLM Failover, GitHub Path Parser & Enterprise Architecture Formatter",
     expect(spec).toContain("SOC2, PCI-DSS");
     expect(spec).toContain("hexagonal");
     expect(spec).toContain("openapi.yaml");
+  });
+});
+
+describe("Security Hardening & Performance Checks", () => {
+  it("caches derived AES-256-GCM vault key so repeated encrypt/decrypt stays fast", () => {
+    // Prime cache once
+    encryptSecret("warmup", "perf-seed");
+    const start = performance.now();
+    for (let i = 0; i < 50; i++) {
+      const enc = encryptSecret(`secret-${i}`, "perf-seed");
+      expect(decryptSecret(enc, "perf-seed")).toBe(`secret-${i}`);
+    }
+    const elapsedMs = performance.now() - start;
+    expect(elapsedMs).toBeLessThan(200);
+  });
+
+  it("enforces same-origin CSRF checks on cookie-based mutations while allowing Bearer tokens", () => {
+    const crossOriginPost = new Request("https://app.example.com/api/projects", {
+      method: "POST",
+      headers: {
+        host: "app.example.com",
+        origin: "https://evil.example.net",
+      },
+    });
+    expect(verifySameOrigin(crossOriginPost)?.status).toBe(403);
+
+    const sameOriginPost = new Request("https://app.example.com/api/projects", {
+      method: "POST",
+      headers: {
+        host: "app.example.com",
+        origin: "https://app.example.com",
+      },
+    });
+    expect(verifySameOrigin(sameOriginPost)).toBeNull();
+
+    const bearerPost = new Request("https://app.example.com/api/projects", {
+      method: "POST",
+      headers: {
+        host: "app.example.com",
+        origin: "https://evil.example.net",
+        authorization: "Bearer some.jwt.token",
+      },
+    });
+    expect(verifySameOrigin(bearerPost)).toBeNull();
+  });
+
+  it("pins HS256 on JWT verification and rejects alg:none tokens", () => {
+    const token = signSessionToken({
+      id: "u1",
+      email: "dev@valkyrie.app",
+      username: "dev",
+      name: "Dev",
+      role: "developer",
+      tenantId: "acme-corp",
+    });
+    const verified = verifySessionToken(token);
+    expect(verified?.id).toBe("u1");
+
+    const algNoneHeader = Buffer.from(JSON.stringify({ alg: "none", typ: "JWT" })).toString("base64url");
+    const payload = Buffer.from(JSON.stringify({ id: "admin", role: "admin" })).toString("base64url");
+    expect(verifySessionToken(`${algNoneHeader}.${payload}.`)).toBeNull();
+  });
+
+  it("flags wildcard CORS with credentials, weak random tokens, and Anthropic secret keys", () => {
+    const findings = runStaticSecurityScan([
+      {
+        path: "src/server.ts",
+        content: [
+          'const cfg = { origin: "*", credentials: true };',
+          'const apiKey = "sk-ant-api03-1234567890abcdef";',
+          "const sessionToken = Math.random().toString(36);",
+        ].join("\n"),
+      },
+    ]);
+    const rules = new Set(findings.map((f) => f.rule));
+    expect(rules.has("CORS_WILDCARD_CREDENTIALS")).toBe(true);
+    expect(rules.has("HARDCODED_SECRET")).toBe(true);
+    expect(rules.has("WEAK_RANDOM_SECRET")).toBe(true);
   });
 });

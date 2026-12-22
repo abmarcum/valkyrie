@@ -49,6 +49,11 @@ export async function POST(request: Request) {
     return NextResponse.json({ error: parsed.error.issues[0]?.message || "Invalid user payload." }, { status: 400 });
   }
 
+  const tenant = await prisma.tenant.findUnique({ where: { id: parsed.data.tenantId }, select: { id: true } });
+  if (!tenant) {
+    return NextResponse.json({ error: "Target tenant does not exist." }, { status: 400 });
+  }
+
   try {
     const user = await prisma.user.create({
       data: {
@@ -76,16 +81,26 @@ export async function PATCH(request: Request) {
     return NextResponse.json({ error: "Invalid user update payload." }, { status: 400 });
   }
 
-  const updated = await prisma.user.update({
-    where: { id: parsed.data.id },
-    data: {
-      ...(parsed.data.role ? { role: parsed.data.role } : {}),
-      ...(parsed.data.tenantId ? { tenantId: parsed.data.tenantId } : {}),
-      ...(parsed.data.password ? { passwordHash: hashPassword(parsed.data.password) } : {}),
-    },
-    select: { id: true, email: true, name: true, role: true, tenantId: true },
-  });
-  return NextResponse.json(updated);
+  try {
+    if (parsed.data.tenantId) {
+      const tenant = await prisma.tenant.findUnique({ where: { id: parsed.data.tenantId }, select: { id: true } });
+      if (!tenant) {
+        return NextResponse.json({ error: "Target tenant does not exist." }, { status: 400 });
+      }
+    }
+    const updated = await prisma.user.update({
+      where: { id: parsed.data.id },
+      data: {
+        ...(parsed.data.role ? { role: parsed.data.role } : {}),
+        ...(parsed.data.tenantId ? { tenantId: parsed.data.tenantId } : {}),
+        ...(parsed.data.password ? { passwordHash: hashPassword(parsed.data.password) } : {}),
+      },
+      select: { id: true, email: true, name: true, role: true, tenantId: true },
+    });
+    return NextResponse.json(updated);
+  } catch {
+    return NextResponse.json({ error: "User not found." }, { status: 404 });
+  }
 }
 
 export async function DELETE(request: Request) {
@@ -99,6 +114,10 @@ export async function DELETE(request: Request) {
     return NextResponse.json({ error: "Cannot delete your own active admin account." }, { status: 400 });
   }
 
-  await prisma.user.delete({ where: { id } });
-  return NextResponse.json({ success: true });
+  try {
+    await prisma.user.delete({ where: { id } });
+    return NextResponse.json({ success: true });
+  } catch {
+    return NextResponse.json({ error: "User not found." }, { status: 404 });
+  }
 }

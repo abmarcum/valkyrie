@@ -47,7 +47,7 @@ const STATIC_SECURITY_RULES: StaticSecurityRule[] = [
     id: "HARDCODED_SECRET",
     severity: "high",
     pattern:
-      /(?:api[_-]?key|secret[_-]?key|password|private[_-]?key|token)\s*[:=]\s*["'](?:sk-[A-Za-z0-9_-]{12,}|AIza[A-Za-z0-9_-]{20,}|ghp_[A-Za-z0-9]{20,}|AKIA[0-9A-Z]{16})["']/i,
+      /(?:api[_-]?key|secret[_-]?key|password|private[_-]?key|token)\s*[:=]\s*["'](?:sk-(?:ant-)?[A-Za-z0-9_-]{12,}|sk_live_[A-Za-z0-9]{12,}|AIza[A-Za-z0-9_-]{20,}|ghp_[A-Za-z0-9]{20,}|github_pat_[A-Za-z0-9_]{20,}|AKIA[0-9A-Z]{16})["']/i,
     message: "Hardcoded credential or cloud/API secret literal detected.",
   },
   {
@@ -105,6 +105,19 @@ const STATIC_SECURITY_RULES: StaticSecurityRule[] = [
     severity: "high",
     pattern: /\b(?:JWT_SECRET|jwtSecret)\s*[:=]\s*["'][^"']{6,}["']/,
     message: "Hardcoded JWT signing secret detected; load secrets from environment variables.",
+    ignoreTestFiles: true,
+  },
+  {
+    id: "CORS_WILDCARD_CREDENTIALS",
+    severity: "high",
+    pattern: /origin\s*:\s*["']\*["'][^}\n]*credentials\s*:\s*true|credentials\s*:\s*true[^}\n]*origin\s*:\s*["']\*["']/,
+    message: "Wildcard CORS origin '*' combined with credentials:true allows cross-site credential theft.",
+  },
+  {
+    id: "WEAK_RANDOM_SECRET",
+    severity: "medium",
+    pattern: /(?:token|secret|password|sessionId|apiKey)\s*[:=][^;\n]*Math\.random\s*\(/i,
+    message: "Non-cryptographic Math.random() used for security-sensitive value; use crypto.randomBytes.",
     ignoreTestFiles: true,
   },
 ];

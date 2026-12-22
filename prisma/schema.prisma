@@ -86,6 +86,7 @@ model AgentRun {
   updatedAt        DateTime @updatedAt
 
   @@index([status])
+  @@index([updatedAt])
 }
 
 model ProjectFile {

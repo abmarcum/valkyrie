@@ -4,6 +4,7 @@ import { prisma } from "@/lib/db";
 import { requireAuth } from "@/lib/auth";
 import { isValidProjectId } from "@/lib/codegen/path-safety";
 import { runSpecRevisionStep } from "@/workflows/steps";
+import { enforceRateLimit } from "@/lib/rate-limit";
 
 const schema = z.object({
   feedback: z.string().trim().min(5, "Please describe the specification changes needed.").max(8000),
@@ -15,6 +16,9 @@ export async function POST(
 ) {
   const auth = requireAuth(request, ["admin", "developer", "user"]);
   if ("errorResponse" in auth) return auth.errorResponse;
+
+  const limited = await enforceRateLimit(request, "revise-specs", 10, 60, auth.user.id);
+  if (limited) return limited;
 
   const { id } = await context.params;
   if (!isValidProjectId(id)) {

@@ -1,6 +1,6 @@
 "use client";
 
-import React, { useCallback, useEffect, useState } from "react";
+import React, { useCallback, useEffect, useRef, useState } from "react";
 import { useParams, useRouter } from "next/navigation";
 import { AppHeader, type HeaderUser } from "@/components/AppHeader";
 import { ToastStack, useToast } from "@/components/AppleFeedback";
@@ -59,6 +59,16 @@ const ACTIVE_POLL_STATUSES = new Set([
   "DOCUMENTING",
 ]);
 
+function isSafeHttpsUrl(url: string | null | undefined): url is string {
+  if (!url) return false;
+  try {
+    const parsed = new URL(url);
+    return parsed.protocol === "https:" || parsed.protocol === "http:";
+  } catch {
+    return false;
+  }
+}
+
 export default function ProjectRunPage() {
   const params = useParams<{ id: string }>();
   const projectId = params?.id;
@@ -86,6 +96,7 @@ export default function ProjectRunPage() {
   const [iteratePr, setIteratePr] = useState(false);
   const [verifying, setVerifying] = useState(false);
   const [repoUrlInput, setRepoUrlInput] = useState("");
+  const repoUrlInitializedRef = useRef(false);
   const [pushingPr, setPushingPr] = useState(false);
 
   const fetchRun = useCallback(async () => {
@@ -98,12 +109,13 @@ export default function ProjectRunPage() {
     if (res.ok) {
       const data = (await res.json()) as RunDetails;
       setRun(data);
-      if (data.vcsRepoUrl && !repoUrlInput) {
+      if (data.vcsRepoUrl && !repoUrlInitializedRef.current) {
+        repoUrlInitializedRef.current = true;
         setRepoUrlInput(data.vcsRepoUrl);
       }
       setSelectedPath((prev) => prev || data.files[0]?.path || "");
     }
-  }, [projectId, router, repoUrlInput]);
+  }, [projectId, router]);
 
   const loadFile = useCallback(
     async (filePath: string) => {
@@ -145,14 +157,24 @@ export default function ProjectRunPage() {
     }
   }, [selectedPath, loadFile]);
 
-  // Clean REST polling while workflow is in-flight (serverless-native)
+  // Clean REST polling keyed on primitive runStatus (prevents timer churn on every render)
+  // and pauses automatically while the browser tab is hidden to save Vercel compute & DB load.
+  const runStatus = run?.status;
   useEffect(() => {
-    if (!run || !ACTIVE_POLL_STATUSES.has(run.status)) return;
+    if (!runStatus || !ACTIVE_POLL_STATUSES.has(runStatus)) return;
     const timer = setInterval(() => {
+      if (typeof document !== "undefined" && document.hidden) return;
       void fetchRun();
-    }, 2500);
-    return () => clearInterval(timer);
-  }, [run, fetchRun]);
+    }, 3000);
+    const onVisibility = () => {
+      if (!document.hidden) void fetchRun();
+    };
+    document.addEventListener("visibilitychange", onVisibility);
+    return () => {
+      clearInterval(timer);
+      document.removeEventListener("visibilitychange", onVisibility);
+    };
+  }, [runStatus, fetchRun]);
 
   const handleApprove = async () => {
     setApproving(true);
@@ -613,7 +635,7 @@ export default function ProjectRunPage() {
                 {pushingPr ? "Pushing PR…" : "Push & Open PR"}
               </button>
             </div>
-            {run.prUrl && (
+            {isSafeHttpsUrl(run.prUrl) && (
               <a
                 href={run.prUrl}
                 target="_blank"

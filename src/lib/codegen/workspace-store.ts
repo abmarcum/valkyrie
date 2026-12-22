@@ -171,6 +171,86 @@ export async function applySurgicalEditInDb(params: {
   };
 }
 
+export async function bulkInsertProjectFiles(params: {
+  projectId: string;
+  files: Array<{ path: string; content: string; role?: FileRole }>;
+  agent: string;
+}): Promise<number> {
+  const rows: Array<{
+    projectId: string;
+    path: string;
+    content: string;
+    role: string;
+    sizeBytes: number;
+    updatedBy: string;
+  }> = [];
+
+  for (const f of params.files) {
+    const clean = normalizeVirtualPath(f.path);
+    if (!isValidFilePath(clean)) continue;
+    const sizeBytes = Buffer.byteLength(f.content, "utf-8");
+    if (sizeBytes > MAX_FILE_BYTES) continue;
+    rows.push({
+      projectId: params.projectId,
+      path: clean,
+      content: f.content,
+      role: f.role || inferFileRole(clean),
+      sizeBytes,
+      updatedBy: params.agent,
+    });
+  }
+
+  if (rows.length === 0) return 0;
+  const result = await prisma.projectFile.createMany({
+    data: rows,
+    skipDuplicates: true,
+  });
+  return result.count;
+}
+
+export async function appendRunLogs(
+  projectId: string,
+  entries: Array<{ agent: string; message: string; type?: RunLogEntry["type"] }>,
+  status?: string
+): Promise<void> {
+  if (entries.length === 0 && !status) return;
+  await prisma.$transaction(async (tx) => {
+    const run = await tx.agentRun.findUnique({
+      where: { projectId },
+      select: { logsJson: true },
+    });
+    let logs: RunLogEntry[] = [];
+    if (run?.logsJson) {
+      try {
+        const parsed = JSON.parse(run.logsJson);
+        if (Array.isArray(parsed)) logs = parsed;
+      } catch {
+        logs = [];
+      }
+    }
+    const nowIso = new Date().toISOString();
+    for (const e of entries) {
+      logs.push({
+        timestamp: nowIso,
+        agent: e.agent,
+        message: e.message,
+        type: e.type || "info",
+      });
+    }
+    if (logs.length > 400) {
+      logs = logs.slice(-400);
+    }
+
+    await tx.agentRun.update({
+      where: { projectId },
+      data: {
+        logsJson: JSON.stringify(logs),
+        ...(status ? { status } : {}),
+      },
+    });
+  });
+}
+
 export async function appendRunLog(
   projectId: string,
   agent: string,
@@ -178,35 +258,56 @@ export async function appendRunLog(
   type: RunLogEntry["type"] = "info",
   status?: string
 ): Promise<void> {
-  const run = await prisma.agentRun.findUnique({
-    where: { projectId },
-    select: { logsJson: true },
-  });
-  let logs: RunLogEntry[] = [];
-  if (run?.logsJson) {
-    try {
-      const parsed = JSON.parse(run.logsJson);
-      if (Array.isArray(parsed)) logs = parsed;
-    } catch {
-      logs = [];
-    }
-  }
-  logs.push({
-    timestamp: new Date().toISOString(),
-    agent,
-    message,
-    type,
-  });
-  if (logs.length > 400) {
-    logs = logs.slice(-400);
-  }
+  await appendRunLogs(projectId, [{ agent, message, type }], status);
+}
 
-  await prisma.agentRun.update({
-    where: { projectId },
-    data: {
-      logsJson: JSON.stringify(logs),
-      ...(status ? { status } : {}),
-    },
+export async function recordBatchTokenUsage(
+  projectId: string,
+  usages: Array<{ provider: string; promptTokens: number; completionTokens: number }>
+): Promise<RunCostInfo> {
+  const validUsages = usages.filter((u) => u.promptTokens > 0 || u.completionTokens > 0);
+  return prisma.$transaction(async (tx) => {
+    const run = await tx.agentRun.findUnique({
+      where: { projectId },
+      select: { costJson: true },
+    });
+    let current: RunCostInfo = { promptTokens: 0, completionTokens: 0, costUSD: 0 };
+    if (run?.costJson) {
+      try {
+        const parsed = JSON.parse(run.costJson);
+        current = {
+          promptTokens: Number(parsed.promptTokens) || 0,
+          completionTokens: Number(parsed.completionTokens) || 0,
+          costUSD: Number(parsed.costUSD) || 0,
+        };
+      } catch {
+        // keep zero
+      }
+    }
+
+    if (validUsages.length === 0) return current;
+
+    let addPrompt = 0;
+    let addCompletion = 0;
+    let addCost = 0;
+    for (const u of validUsages) {
+      addPrompt += u.promptTokens;
+      addCompletion += u.completionTokens;
+      addCost += calculateLlmCost(u.provider, u.promptTokens, u.completionTokens).totalCost;
+    }
+
+    const next: RunCostInfo = {
+      promptTokens: current.promptTokens + addPrompt,
+      completionTokens: current.completionTokens + addCompletion,
+      costUSD: Number((current.costUSD + addCost).toFixed(6)),
+    };
+
+    await tx.agentRun.update({
+      where: { projectId },
+      data: { costJson: JSON.stringify(next) },
+    });
+
+    return next;
   });
 }
 
@@ -216,37 +317,7 @@ export async function recordTokenUsage(
   promptTokens: number,
   completionTokens: number
 ): Promise<RunCostInfo> {
-  const run = await prisma.agentRun.findUnique({
-    where: { projectId },
-    select: { costJson: true },
-  });
-  let current: RunCostInfo = { promptTokens: 0, completionTokens: 0, costUSD: 0 };
-  if (run?.costJson) {
-    try {
-      const parsed = JSON.parse(run.costJson);
-      current = {
-        promptTokens: Number(parsed.promptTokens) || 0,
-        completionTokens: Number(parsed.completionTokens) || 0,
-        costUSD: Number(parsed.costUSD) || 0,
-      };
-    } catch {
-      // keep zero
-    }
-  }
-
-  const delta = calculateLlmCost(provider, promptTokens, completionTokens);
-  const next: RunCostInfo = {
-    promptTokens: current.promptTokens + promptTokens,
-    completionTokens: current.completionTokens + completionTokens,
-    costUSD: Number((current.costUSD + delta.totalCost).toFixed(6)),
-  };
-
-  await prisma.agentRun.update({
-    where: { projectId },
-    data: { costJson: JSON.stringify(next) },
-  });
-
-  return next;
+  return recordBatchTokenUsage(projectId, [{ provider, promptTokens, completionTokens }]);
 }
 
 export async function checkProjectBudget(projectId: string): Promise<BudgetCheckResult> {

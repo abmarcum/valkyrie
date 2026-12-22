@@ -6,6 +6,7 @@ import { loadSettings } from "@/lib/settings";
 import { loadAllProjectFiles, appendRunLog } from "@/lib/codegen/workspace-store";
 import { buildVerificationScorecard } from "@/lib/codegen/security-scan";
 import { runSandboxVerification } from "@/lib/delivery/sandbox";
+import { enforceRateLimit } from "@/lib/rate-limit";
 
 export async function POST(
   request: Request,
@@ -13,6 +14,9 @@ export async function POST(
 ) {
   const auth = requireAuth(request, ["admin", "developer", "user"]);
   if ("errorResponse" in auth) return auth.errorResponse;
+
+  const limited = await enforceRateLimit(request, "verify-run", 10, 60, auth.user.id);
+  if (limited) return limited;
 
   const { id } = await context.params;
   if (!isValidProjectId(id)) {

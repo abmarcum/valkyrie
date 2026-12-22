@@ -36,6 +36,16 @@ function statusBadge(status: "pass" | "warn" | "fail" | "pending") {
   return "bg-[#F5F5F7] text-[#6E6E73] border-black/[0.08]";
 }
 
+function isSafeHttpUrl(url: string | null | undefined): url is string {
+  if (!url) return false;
+  try {
+    const parsed = new URL(url);
+    return parsed.protocol === "https:" || parsed.protocol === "http:";
+  } catch {
+    return false;
+  }
+}
+
 export function VerificationScorecard({
   scorecard,
   prUrl,
@@ -141,7 +151,7 @@ export function VerificationScorecard({
             </span>
           </div>
           <p className="text-xs text-[#6E6E73] leading-snug">{scorecard.tests.summary}</p>
-          {prUrl && (
+          {isSafeHttpUrl(prUrl) && (
             <a
               href={prUrl}
               target="_blank"

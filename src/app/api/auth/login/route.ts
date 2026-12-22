@@ -1,7 +1,7 @@
 import { NextResponse } from "next/server";
 import { z } from "zod";
 import { prisma } from "@/lib/db";
-import { verifyPassword } from "@/lib/crypto";
+import { DUMMY_PASSWORD_HASH, verifyPassword } from "@/lib/crypto";
 import {
   buildSessionCookie,
   ensureBootstrapData,
@@ -10,14 +10,21 @@ import {
   type SessionUser,
   type UserRole,
 } from "@/lib/auth";
+import { enforceRateLimit, verifySameOrigin } from "@/lib/rate-limit";
 
 const loginSchema = z.object({
   mode: z.enum(["password", "quick"]).default("password"),
   email: z.string().trim().min(1).max(160),
-  password: z.string().optional(),
+  password: z.string().max(128).optional(),
 });
 
 export async function POST(request: Request) {
+  const csrfError = verifySameOrigin(request);
+  if (csrfError) return csrfError;
+
+  const limited = await enforceRateLimit(request, "auth-login", 20, 60);
+  if (limited) return limited;
+
   try {
     await ensureBootstrapData();
     const raw = await request.json().catch(() => null);
@@ -46,6 +53,13 @@ export async function POST(request: Request) {
           { status: 400 }
         );
       }
+      // Security: Never allow quick login to bypass password auth on password-protected or admin accounts in production
+      if (user && (user.role === "admin" || user.passwordHash) && process.env.NODE_ENV === "production") {
+        return NextResponse.json(
+          { error: "This account requires password authentication." },
+          { status: 403 }
+        );
+      }
       if (!user) {
         user = await prisma.user.create({
           data: {
@@ -57,7 +71,10 @@ export async function POST(request: Request) {
         });
       }
     } else {
-      if (!password || !user || !user.passwordHash || !verifyPassword(password, user.passwordHash)) {
+      // Constant-time equalization: always run scrypt even if user does not exist
+      const storedHash = user?.passwordHash || DUMMY_PASSWORD_HASH;
+      const passwordValid = Boolean(password) && verifyPassword(password || "", storedHash);
+      if (!user || !user.passwordHash || !passwordValid) {
         return NextResponse.json({ error: "Invalid email or password." }, { status: 401 });
       }
     }

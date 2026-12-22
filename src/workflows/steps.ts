@@ -26,6 +26,7 @@ import {
   checkProjectBudget,
   isRunCancelled,
   loadAllProjectFiles,
+  recordBatchTokenUsage,
   recordTokenUsage,
   upsertProjectFile,
 } from "@/lib/codegen/workspace-store";
@@ -200,9 +201,14 @@ export async function runPlanningStageStep(projectId: string): Promise<{
     }),
   ]);
 
-  for (const r of [archRes, dataRes, uiRes, secRes]) {
-    await recordTokenUsage(projectId, r.providerUsed, r.inputTokens, r.outputTokens);
-  }
+  await recordBatchTokenUsage(
+    projectId,
+    [archRes, dataRes, uiRes, secRes].map((r) => ({
+      provider: r.providerUsed,
+      promptTokens: r.inputTokens,
+      completionTokens: r.outputTokens,
+    }))
+  );
 
   await Promise.all([
     upsertProjectFile({ projectId, filePath: "docs/architecture.md", content: archRes.text.trim() + "\n", agent: "Software Architect", reason: "Initial system architecture", role: "docs" }),
@@ -304,16 +310,18 @@ export async function prepareScaffoldsStep(projectId: string): Promise<{
   const existingPaths = new Set(existingFiles.map((f) => f.path));
 
   const scaffolds = buildDeterministicScaffolds(project.programmingLanguage, existingPaths);
-  for (const s of scaffolds) {
-    await upsertProjectFile({
-      projectId,
-      filePath: s.path,
-      content: s.content,
-      agent: "System",
-      reason: "Deterministic baseline scaffold",
-      role: s.role,
-    });
-  }
+  await Promise.all(
+    scaffolds.map((s) =>
+      upsertProjectFile({
+        projectId,
+        filePath: s.path,
+        content: s.content,
+        agent: "System",
+        reason: "Deterministic baseline scaffold",
+        role: s.role,
+      })
+    )
+  );
 
   const contractFile = existingFiles.find((f) => f.path === "docs/contract.json");
   const { maxFiles } = getScopeMaxFiles(project.projectScope);
@@ -429,7 +437,6 @@ export async function synthesizeWaveStep(params: {
           tier: "coding",
         });
 
-        await recordTokenUsage(projectId, res.providerUsed, res.inputTokens, res.outputTokens);
         const cleanContent = stripCodeFences(res.text);
         await upsertProjectFile({
           projectId,
@@ -439,12 +446,26 @@ export async function synthesizeWaveStep(params: {
           reason: `Wave ${waveIndex + 1} DAG synthesis`,
           role: spec.role,
         });
-        return spec.path;
+        return {
+          path: spec.path,
+          provider: res.providerUsed,
+          promptTokens: res.inputTokens,
+          completionTokens: res.outputTokens,
+        };
       })
     );
 
-    for (const p of results) {
-      generatedPaths.push(p);
+    await recordBatchTokenUsage(
+      projectId,
+      results.map((r) => ({
+        provider: r.provider,
+        promptTokens: r.promptTokens,
+        completionTokens: r.completionTokens,
+      }))
+    );
+
+    for (const r of results) {
+      generatedPaths.push(r.path);
     }
   }
 
@@ -699,32 +720,36 @@ Output EXACTLY these 2 files separated by '## <path>' headers:
     }),
   ]);
 
-  await recordTokenUsage(projectId, sreRes.providerUsed, sreRes.inputTokens, sreRes.outputTokens);
-  await recordTokenUsage(projectId, docsRes.providerUsed, docsRes.inputTokens, docsRes.outputTokens);
+  await recordBatchTokenUsage(projectId, [
+    { provider: sreRes.providerUsed, promptTokens: sreRes.inputTokens, completionTokens: sreRes.outputTokens },
+    { provider: docsRes.providerUsed, promptTokens: docsRes.inputTokens, completionTokens: docsRes.outputTokens },
+  ]);
 
   const sreFiles = parseMultiFileMarkdown(sreRes.text);
-  for (const f of sreFiles) {
-    await upsertProjectFile({
-      projectId,
-      filePath: f.path,
-      content: f.content,
-      agent: "Site Reliability Engineer",
-      reason: "SRE IaC & CI synthesis",
-      role: "infra",
-    });
-  }
-
   const docFiles = parseMultiFileMarkdown(docsRes.text);
-  for (const f of docFiles) {
-    await upsertProjectFile({
-      projectId,
-      filePath: f.path,
-      content: f.content,
-      agent: "Technical Writer",
-      reason: "Documentation synthesis",
-      role: "docs",
-    });
-  }
+
+  await Promise.all([
+    ...sreFiles.map((f) =>
+      upsertProjectFile({
+        projectId,
+        filePath: f.path,
+        content: f.content,
+        agent: "Site Reliability Engineer",
+        reason: "SRE IaC & CI synthesis",
+        role: "infra",
+      })
+    ),
+    ...docFiles.map((f) =>
+      upsertProjectFile({
+        projectId,
+        filePath: f.path,
+        content: f.content,
+        agent: "Technical Writer",
+        reason: "Documentation synthesis",
+        role: "docs",
+      })
+    ),
+  ]);
 
   // Refresh final verification scorecard preserving prior build/test status
   const updatedFiles = await loadAllProjectFiles(projectId);
@@ -867,6 +892,12 @@ export async function runSpecRevisionStep(projectId: string, feedback: string): 
 
   const project = await prisma.project.findUnique({ where: { id: projectId } });
   if (!project) throw new Error(`Project '${projectId}' not found.`);
+
+  const budget = await checkProjectBudget(projectId);
+  if (!budget.allowed) {
+    await appendRunLog(projectId, "Budget Guard", budget.reason || "Budget cap reached.", "warning");
+    throw new Error(budget.reason || "Budget cap reached.");
+  }
 
   await appendRunLog(projectId, "Software Architect", `Revising specifications per feedback: "${feedback.slice(0, 140)}"`, "info");
 
