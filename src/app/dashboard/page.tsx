@@ -58,6 +58,7 @@ export default function DashboardPage() {
 
   // Studio Form State
   const [inputMode, setInputMode] = useState<"prompt" | "enterprise_architecture" | "import">("prompt");
+  const [workspaceTopology, setWorkspaceTopology] = useState<"single_service" | "monorepo">("single_service");
   const [projectName, setProjectName] = useState("");
   const [description, setDescription] = useState("");
   const [language, setLanguage] = useState("typescript");
@@ -217,6 +218,7 @@ export default function DashboardPage() {
         body: JSON.stringify({
           projectName: projectName.trim(),
           inputMode,
+          workspaceTopology,
           description: description.trim(),
           architectureInput,
           language,
@@ -644,6 +646,19 @@ export default function DashboardPage() {
                     <option value="small">Small (5-8 files)</option>
                     <option value="medium">Medium (8-12 files)</option>
                     <option value="large">Enterprise (12-18 files)</option>
+                  </select>
+                </div>
+                <div>
+                  <label className="block text-[11px] font-medium text-[#6E6E73] mb-1">Topology</label>
+                  <select
+                    value={workspaceTopology}
+                    onChange={(e) =>
+                      setWorkspaceTopology(e.target.value as "single_service" | "monorepo")
+                    }
+                    className="w-full bg-white border border-[#D2D2D7] rounded-xl px-3 py-2 text-xs"
+                  >
+                    <option value="single_service">Single Service</option>
+                    <option value="monorepo">Multi-Service Monorepo</option>
                   </select>
                 </div>
                 <div>

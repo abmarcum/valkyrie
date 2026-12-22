@@ -17,6 +17,7 @@
     "@prisma/client": "^6.16.0",
     "@vercel/sandbox": "latest",
     "jsonwebtoken": "^9.0.2",
+    "mermaid": "^13.0.0",
     "next": "16.2.10",
     "pdf-parse": "^1.1.1",
     "react": "19.2.4",

@@ -17,7 +17,7 @@ export function AppHeader({
   activePage,
 }: {
   user: HeaderUser | null;
-  activePage?: "dashboard" | "project" | "admin";
+  activePage?: "dashboard" | "project" | "benchmarks" | "admin";
 }) {
   const router = useRouter();
 
@@ -59,6 +59,16 @@ export function AppHeader({
                 }`}
               >
                 Studio
+              </Link>
+              <Link
+                href="/benchmarks"
+                className={`px-3 py-1.5 rounded-full text-xs font-medium transition-colors ${
+                  activePage === "benchmarks"
+                    ? "bg-[#1D1D1F] text-white"
+                    : "text-[#6E6E73] hover:text-[#1D1D1F] hover:bg-[#F5F5F7]"
+                }`}
+              >
+                A/B Benchmarks
               </Link>
               {user.role === "admin" && (
                 <Link

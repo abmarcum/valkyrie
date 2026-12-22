@@ -1,13 +1,14 @@
 import { NextResponse } from "next/server";
 import { z } from "zod";
 import { prisma } from "@/lib/db";
-import { requireAuth } from "@/lib/auth";
+import { requireAuthOrApiToken } from "@/lib/auth";
 import { isValidProjectId } from "@/lib/codegen/path-safety";
 import { loadSettings } from "@/lib/settings";
 import { appendRunLog, loadAllProjectFiles } from "@/lib/codegen/workspace-store";
 import { buildVerificationScorecard } from "@/lib/codegen/security-scan";
 import { pushFilesAndCreatePr } from "@/lib/delivery/github-api";
 import { enforceRateLimit } from "@/lib/rate-limit";
+import { recordAuditLog } from "@/lib/audit";
 
 const schema = z.object({
   repoUrl: z.string().trim().max(300).optional(),
@@ -18,7 +19,7 @@ export async function POST(
   request: Request,
   context: { params: Promise<{ id: string }> }
 ) {
-  const auth = requireAuth(request, ["admin", "developer", "user"]);
+  const auth = await requireAuthOrApiToken(request, ["admin", "developer", "user"]);
   if ("errorResponse" in auth) return auth.errorResponse;
 
   const limited = await enforceRateLimit(request, "create-pr", 10, 60, auth.user.id);
@@ -49,8 +50,30 @@ export async function POST(
   }
 
   const settings = await loadSettings();
+
+  // Two-person governance gate for regulated compliance frameworks (HIPAA, PCI-DSS, FedRAMP)
+  if (settings.requireTwoPersonPr && project.architectureInputJson) {
+    try {
+      const ea = JSON.parse(project.architectureInputJson) as { complianceFrameworks?: string[] };
+      const regulated = (ea.complianceFrameworks || []).filter((f) =>
+        ["HIPAA", "PCI-DSS", "FedRAMP"].includes(f)
+      );
+      if (regulated.length > 0 && !project.prApprovedBy) {
+        return NextResponse.json(
+          {
+            error: `Two-person PR release approval required for regulated compliance (${regulated.join(", ")}). Have a second reviewer or admin click "Peer-Approve PR Release" first.`,
+            requiresPeerApproval: true,
+          },
+          { status: 403 }
+        );
+      }
+    } catch {
+      // ignore malformed JSON
+    }
+  }
+
   const files = await loadAllProjectFiles(id);
-  const scorecard = buildVerificationScorecard(files);
+  const scorecard = buildVerificationScorecard(files, { language: project.programmingLanguage });
 
   const prBody = [
     `## Valkyrie Enterprise Delivery`,
@@ -84,6 +107,15 @@ export async function POST(
       },
     });
     await appendRunLog(id, "GitHub Delivery", result.message, "success");
+    await recordAuditLog({
+      actorId: auth.user.id,
+      actorEmail: auth.user.email,
+      action: "PUSH_GITHUB_PR",
+      resourceType: "project",
+      resourceId: id,
+      metadata: { repoUrl: targetRepo, prUrl: result.prUrl, branch: result.branch },
+      request,
+    });
     return NextResponse.json(result);
   }
 

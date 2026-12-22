@@ -44,6 +44,35 @@ interface PersonaRow {
   enabled: boolean;
 }
 
+interface KnowledgeDocRow {
+  id: string;
+  title: string;
+  category: string;
+  tags: string;
+  content: string;
+  updatedAt: string;
+}
+
+interface ApiTokenRow {
+  id: string;
+  name: string;
+  prefix: string;
+  lastUsedAt: string | null;
+  expiresAt: string | null;
+  revokedAt: string | null;
+  user: { email: string; role: string };
+}
+
+interface AuditLogRow {
+  id: string;
+  actorEmail: string;
+  action: string;
+  resourceType: string;
+  resourceId: string;
+  ipAddress: string;
+  createdAt: string;
+}
+
 export default function AdminPage() {
   const router = useRouter();
   const { toasts, toast, dismiss } = useToast();
@@ -60,11 +89,28 @@ export default function AdminPage() {
   const [googleApiKey, setGoogleApiKey] = useState("");
   const [openaiApiKey, setOpenaiApiKey] = useState("");
   const [githubToken, setGithubToken] = useState("");
+  const [githubWebhookSecret, setGithubWebhookSecret] = useState("");
+  const [vercelDeployToken, setVercelDeployToken] = useState("");
+  const [vercelTeamId, setVercelTeamId] = useState("");
   const [defaultRunBudgetUsd, setDefaultRunBudgetUsd] = useState("5.00");
   const [sandboxEnabled, setSandboxEnabled] = useState(false);
+  const [requireTwoPersonPr, setRequireTwoPersonPr] = useState(true);
   const [orgPlaybook, setOrgPlaybook] = useState("");
   const [keysEncrypted, setKeysEncrypted] = useState(true);
   const [savingSettings, setSavingSettings] = useState(false);
+
+  // Knowledge Base, API Tokens & Audit Log state
+  const [knowledgeDocs, setKnowledgeDocs] = useState<KnowledgeDocRow[]>([]);
+  const [kbTitle, setKbTitle] = useState("");
+  const [kbCategory, setKbCategory] = useState("template");
+  const [kbTags, setKbTags] = useState("");
+  const [kbContent, setKbContent] = useState("");
+
+  const [apiTokens, setApiTokens] = useState<ApiTokenRow[]>([]);
+  const [tokenName, setTokenName] = useState("");
+  const [createdTokenPlain, setCreatedTokenPlain] = useState("");
+
+  const [auditLogs, setAuditLogs] = useState<AuditLogRow[]>([]);
 
   // Persona tuning state
   const [personas, setPersonas] = useState<PersonaRow[]>([]);
@@ -80,13 +126,17 @@ export default function AdminPage() {
   const [newUserTenant, setNewUserTenant] = useState("acme-corp");
 
   const loadAll = async () => {
-    const [settingsRes, statsRes, tenantsRes, usersRes, personasRes] = await Promise.all([
-      fetch("/api/admin/settings"),
-      fetch("/api/admin/stats"),
-      fetch("/api/admin/tenants"),
-      fetch("/api/admin/users"),
-      fetch("/api/admin/personas"),
-    ]);
+    const [settingsRes, statsRes, tenantsRes, usersRes, personasRes, kbRes, tokensRes, auditRes] =
+      await Promise.all([
+        fetch("/api/admin/settings"),
+        fetch("/api/admin/stats"),
+        fetch("/api/admin/tenants"),
+        fetch("/api/admin/users"),
+        fetch("/api/admin/personas"),
+        fetch("/api/admin/knowledge"),
+        fetch("/api/admin/tokens"),
+        fetch("/api/admin/audit"),
+      ]);
     if (settingsRes.ok) {
       const s = await settingsRes.json();
       setSelectedProvider(s.selectedProvider || "anthropic");
@@ -95,8 +145,12 @@ export default function AdminPage() {
       setGoogleApiKey(s.googleApiKey || "");
       setOpenaiApiKey(s.openaiApiKey || "");
       setGithubToken(s.githubToken || "");
+      setGithubWebhookSecret(s.githubWebhookSecret || "");
+      setVercelDeployToken(s.vercelDeployToken || "");
+      setVercelTeamId(s.vercelTeamId || "");
       setDefaultRunBudgetUsd(String(s.defaultRunBudgetUsd ?? 5));
       setSandboxEnabled(Boolean(s.sandboxEnabled));
+      setRequireTwoPersonPr(s.requireTwoPersonPr !== false);
       setOrgPlaybook(s.orgPlaybook || "");
       setKeysEncrypted(Boolean(s.keysEncrypted));
     }
@@ -108,6 +162,9 @@ export default function AdminPage() {
     }
     if (usersRes.ok) setUsers(await usersRes.json());
     if (personasRes.ok) setPersonas(await personasRes.json());
+    if (kbRes.ok) setKnowledgeDocs(await kbRes.json());
+    if (tokensRes.ok) setApiTokens(await tokensRes.json());
+    if (auditRes.ok) setAuditLogs(await auditRes.json());
   };
 
   useEffect(() => {
@@ -137,8 +194,12 @@ export default function AdminPage() {
           googleApiKey,
           openaiApiKey,
           githubToken,
+          githubWebhookSecret,
+          vercelDeployToken,
+          vercelTeamId,
           defaultRunBudgetUsd: Number(defaultRunBudgetUsd) || 0,
           sandboxEnabled,
+          requireTwoPersonPr,
           orgPlaybook,
         }),
       });
@@ -217,6 +278,65 @@ export default function AdminPage() {
     setPersonas((prev) =>
       prev.map((p) => (p.id === activePersona.id ? { ...p, ...patch } : p))
     );
+  };
+
+  const handleAddKnowledgeDoc = async (e: React.FormEvent) => {
+    e.preventDefault();
+    if (!kbTitle.trim() || !kbContent.trim()) return;
+    const res = await fetch("/api/admin/knowledge", {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({
+        title: kbTitle.trim(),
+        category: kbCategory,
+        tags: kbTags.trim(),
+        content: kbContent.trim(),
+      }),
+    });
+    if (res.ok) {
+      toast("Added document to Enterprise Knowledge Base.", "success");
+      setKbTitle("");
+      setKbTags("");
+      setKbContent("");
+      await loadAll();
+    } else {
+      toast("Failed to save Knowledge Base doc.", "error");
+    }
+  };
+
+  const handleDeleteKnowledgeDoc = async (id: string) => {
+    const res = await fetch(`/api/admin/knowledge?id=${encodeURIComponent(id)}`, { method: "DELETE" });
+    if (res.ok) {
+      toast("Deleted Knowledge Base doc.", "info");
+      await loadAll();
+    }
+  };
+
+  const handleCreateToken = async (e: React.FormEvent) => {
+    e.preventDefault();
+    if (!tokenName.trim()) return;
+    const res = await fetch("/api/admin/tokens", {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ name: tokenName.trim(), expiresInDays: 90 }),
+    });
+    const data = await res.json().catch(() => ({}));
+    if (res.ok && data.token) {
+      setCreatedTokenPlain(data.token);
+      setTokenName("");
+      toast("API Token created — copy it now, it will not be shown again.", "success");
+      await loadAll();
+    } else {
+      toast(data.error || "Failed to create API token.", "error");
+    }
+  };
+
+  const handleRevokeToken = async (id: string) => {
+    const res = await fetch(`/api/admin/tokens?id=${encodeURIComponent(id)}`, { method: "DELETE" });
+    if (res.ok) {
+      toast("API token revoked.", "warning");
+      await loadAll();
+    }
   };
 
   const handleSavePersona = async () => {
@@ -383,25 +503,79 @@ export default function AdminPage() {
                 className="w-full bg-white border border-[#D2D2D7] rounded-xl px-3.5 py-2.5 text-xs font-mono"
               />
             </div>
+            <div>
+              <label className="block text-xs font-medium text-[#6E6E73] mb-1">
+                GitHub Webhook Secret (for /api/webhooks/github Auto-Fix)
+              </label>
+              <input
+                type="password"
+                value={githubWebhookSecret}
+                onChange={(e) => setGithubWebhookSecret(e.target.value)}
+                placeholder="HMAC-SHA256 webhook secret"
+                className="w-full bg-white border border-[#D2D2D7] rounded-xl px-3.5 py-2.5 text-xs font-mono"
+              />
+            </div>
+            <div>
+              <label className="block text-xs font-medium text-[#6E6E73] mb-1">
+                Vercel Deploy Token (One-Click Live Previews)
+              </label>
+              <input
+                type="password"
+                value={vercelDeployToken}
+                onChange={(e) => setVercelDeployToken(e.target.value)}
+                placeholder="Vercel API token"
+                className="w-full bg-white border border-[#D2D2D7] rounded-xl px-3.5 py-2.5 text-xs font-mono"
+              />
+            </div>
+            <div>
+              <label className="block text-xs font-medium text-[#6E6E73] mb-1">
+                Vercel Team ID (Optional)
+              </label>
+              <input
+                type="text"
+                value={vercelTeamId}
+                onChange={(e) => setVercelTeamId(e.target.value)}
+                placeholder="team_..."
+                className="w-full bg-white border border-[#D2D2D7] rounded-xl px-3.5 py-2.5 text-xs font-mono"
+              />
+            </div>
           </div>
 
-          <label className="flex items-center gap-3 p-4 rounded-2xl bg-[#FAFAFC] border border-black/[0.06] cursor-pointer">
-            <input
-              type="checkbox"
-              checked={sandboxEnabled}
-              onChange={(e) => setSandboxEnabled(e.target.checked)}
-              className="w-4 h-4"
-            />
-            <div>
-              <div className="text-xs font-semibold text-[#1D1D1F]">
-                Enable Vercel Sandbox Live Build &amp; Test Verification (@vercel/sandbox)
+          <div className="grid grid-cols-1 md:grid-cols-2 gap-3">
+            <label className="flex items-center gap-3 p-4 rounded-2xl bg-[#FAFAFC] border border-black/[0.06] cursor-pointer">
+              <input
+                type="checkbox"
+                checked={sandboxEnabled}
+                onChange={(e) => setSandboxEnabled(e.target.checked)}
+                className="w-4 h-4"
+              />
+              <div>
+                <div className="text-xs font-semibold text-[#1D1D1F]">
+                  Enable Vercel Sandbox Live Verification (@vercel/sandbox)
+                </div>
+                <div className="text-[11px] text-[#6E6E73]">
+                  Runs isolated Firecracker microVM build &amp; test checks automatically.
+                </div>
               </div>
-              <div className="text-[11px] text-[#6E6E73]">
-                Spins up an isolated Firecracker microVM during QA verification to compile and execute
-                generated tests automatically.
+            </label>
+
+            <label className="flex items-center gap-3 p-4 rounded-2xl bg-[#FAFAFC] border border-black/[0.06] cursor-pointer">
+              <input
+                type="checkbox"
+                checked={requireTwoPersonPr}
+                onChange={(e) => setRequireTwoPersonPr(e.target.checked)}
+                className="w-4 h-4"
+              />
+              <div>
+                <div className="text-xs font-semibold text-[#1D1D1F]">
+                  Two-Person PR Gate for Regulated Apps (HIPAA / PCI-DSS / FedRAMP)
+                </div>
+                <div className="text-[11px] text-[#6E6E73]">
+                  Requires peer approval before pushing regulated enterprise apps to GitHub PRs.
+                </div>
               </div>
-            </div>
-          </label>
+            </label>
+          </div>
 
           <div>
             <label className="block text-xs font-medium text-[#6E6E73] mb-1">
@@ -548,6 +722,179 @@ export default function AdminPage() {
             </div>
           </section>
         )}
+
+        {/* Enterprise Knowledge Base (RAG) & CLI/CI API Tokens */}
+        <div className="grid grid-cols-1 lg:grid-cols-2 gap-6">
+          <section className="bg-white border border-black/[0.06] rounded-3xl p-6 shadow-[0_2px_16px_rgba(0,0,0,0.04)] space-y-4">
+            <div>
+              <h2 className="text-base font-semibold">
+                Enterprise Knowledge Base &amp; Golden Templates ({knowledgeDocs.length})
+              </h2>
+              <p className="text-xs text-[#6E6E73]">
+                Internal SDKs, RFCs, Terraform modules, and Golden Templates auto-retrieved during Planning.
+              </p>
+            </div>
+            <form onSubmit={handleAddKnowledgeDoc} className="space-y-2.5">
+              <div className="grid grid-cols-2 gap-2">
+                <input
+                  type="text"
+                  value={kbTitle}
+                  onChange={(e) => setKbTitle(e.target.value)}
+                  placeholder="Title (e.g. Acme Auth SDK)"
+                  className="bg-[#FAFAFC] border border-[#D2D2D7] rounded-xl px-3 py-2 text-xs"
+                  required
+                />
+                <select
+                  value={kbCategory}
+                  onChange={(e) => setKbCategory(e.target.value)}
+                  className="bg-[#FAFAFC] border border-[#D2D2D7] rounded-xl px-3 py-2 text-xs"
+                >
+                  <option value="template">Golden Template</option>
+                  <option value="sdk">Internal SDK</option>
+                  <option value="rfc">Architecture RFC</option>
+                  <option value="compliance">Compliance Policy</option>
+                  <option value="terraform">Terraform Module</option>
+                </select>
+              </div>
+              <input
+                type="text"
+                value={kbTags}
+                onChange={(e) => setKbTags(e.target.value)}
+                placeholder="Tags (comma-separated: go, auth, postgres, soc2)"
+                className="w-full bg-[#FAFAFC] border border-[#D2D2D7] rounded-xl px-3 py-2 text-xs"
+              />
+              <textarea
+                rows={3}
+                value={kbContent}
+                onChange={(e) => setKbContent(e.target.value)}
+                placeholder="Paste markdown spec, SDK usage snippet, or golden boilerplate..."
+                className="w-full bg-[#FAFAFC] border border-[#D2D2D7] rounded-xl px-3 py-2 text-xs font-mono"
+                required
+              />
+              <button
+                type="submit"
+                className="px-4 py-2 rounded-full bg-[#1D1D1F] text-white text-xs font-medium cursor-pointer"
+              >
+                Add to Knowledge Base
+              </button>
+            </form>
+            <div className="space-y-2 max-h-56 overflow-y-auto custom-scrollbar">
+              {knowledgeDocs.map((d) => (
+                <div
+                  key={d.id}
+                  className="flex items-center justify-between gap-2 px-3.5 py-2.5 rounded-2xl bg-[#FAFAFC] border border-black/[0.05] text-xs"
+                >
+                  <div className="min-w-0">
+                    <div className="font-semibold truncate">{d.title}</div>
+                    <div className="text-[10px] text-[#6E6E73]">
+                      {d.category} {d.tags ? `• ${d.tags}` : ""}
+                    </div>
+                  </div>
+                  <button
+                    type="button"
+                    onClick={() => handleDeleteKnowledgeDoc(d.id)}
+                    className="text-red-600 text-[11px] hover:underline shrink-0 cursor-pointer"
+                  >
+                    Delete
+                  </button>
+                </div>
+              ))}
+            </div>
+          </section>
+
+          <section className="bg-white border border-black/[0.06] rounded-3xl p-6 shadow-[0_2px_16px_rgba(0,0,0,0.04)] space-y-4">
+            <div>
+              <h2 className="text-base font-semibold">CLI &amp; CI API Tokens</h2>
+              <p className="text-xs text-[#6E6E73]">
+                Issue revocable <code className="font-mono">vk_live_...</code> Bearer tokens for CI pipelines
+                and headless automation.
+              </p>
+            </div>
+            <form onSubmit={handleCreateToken} className="flex gap-2">
+              <input
+                type="text"
+                value={tokenName}
+                onChange={(e) => setTokenName(e.target.value)}
+                placeholder="Token label (e.g. GitHub Actions CI)"
+                className="flex-1 bg-[#FAFAFC] border border-[#D2D2D7] rounded-xl px-3 py-2 text-xs"
+                required
+              />
+              <button
+                type="submit"
+                className="px-4 py-2 rounded-xl bg-[#0071E3] text-white text-xs font-medium cursor-pointer"
+              >
+                Generate Token
+              </button>
+            </form>
+            {createdTokenPlain && (
+              <div className="p-3 rounded-2xl bg-emerald-50 border border-emerald-200 text-xs space-y-1">
+                <div className="font-semibold text-emerald-800">
+                  Copy your new token now (shown once):
+                </div>
+                <code className="block font-mono text-[11px] break-all text-emerald-900">
+                  {createdTokenPlain}
+                </code>
+              </div>
+            )}
+            <div className="space-y-2 max-h-56 overflow-y-auto custom-scrollbar">
+              {apiTokens.map((t) => (
+                <div
+                  key={t.id}
+                  className="flex items-center justify-between gap-2 px-3.5 py-2.5 rounded-2xl bg-[#FAFAFC] border border-black/[0.05] text-xs"
+                >
+                  <div className="min-w-0">
+                    <div className="font-semibold truncate">{t.name}</div>
+                    <div className="text-[10px] font-mono text-[#6E6E73]">
+                      {t.prefix}… • {t.revokedAt ? "REVOKED" : "ACTIVE"}
+                    </div>
+                  </div>
+                  {!t.revokedAt && (
+                    <button
+                      type="button"
+                      onClick={() => handleRevokeToken(t.id)}
+                      className="text-red-600 text-[11px] hover:underline shrink-0 cursor-pointer"
+                    >
+                      Revoke
+                    </button>
+                  )}
+                </div>
+              ))}
+            </div>
+          </section>
+        </div>
+
+        {/* Immutable Enterprise Audit Log */}
+        <section className="bg-white border border-black/[0.06] rounded-3xl p-6 shadow-[0_2px_16px_rgba(0,0,0,0.04)] space-y-3">
+          <h2 className="text-base font-semibold">Immutable Enterprise Audit Log ({auditLogs.length})</h2>
+          <div className="overflow-x-auto max-h-72 overflow-y-auto custom-scrollbar">
+            <table className="w-full text-left text-xs">
+              <thead className="text-[11px] text-[#86868B] uppercase border-b border-black/[0.06]">
+                <tr>
+                  <th className="py-2 pr-3">Timestamp</th>
+                  <th className="py-2 pr-3">Actor</th>
+                  <th className="py-2 pr-3">Action</th>
+                  <th className="py-2 pr-3">Resource</th>
+                  <th className="py-2">IP</th>
+                </tr>
+              </thead>
+              <tbody className="divide-y divide-black/[0.04] font-mono text-[11px]">
+                {auditLogs.map((l) => (
+                  <tr key={l.id}>
+                    <td className="py-2 pr-3 text-[#6E6E73] whitespace-nowrap">
+                      {new Date(l.createdAt).toLocaleString()}
+                    </td>
+                    <td className="py-2 pr-3 font-sans font-medium">{l.actorEmail}</td>
+                    <td className="py-2 pr-3 font-semibold text-[#0071E3]">{l.action}</td>
+                    <td className="py-2 pr-3 text-[#6E6E73]">
+                      {l.resourceType}:{l.resourceId.slice(0, 18)}
+                    </td>
+                    <td className="py-2 text-[#86868B]">{l.ipAddress}</td>
+                  </tr>
+                ))}
+              </tbody>
+            </table>
+          </div>
+        </section>
 
         {/* Tenants & Users */}
         <div className="grid grid-cols-1 lg:grid-cols-2 gap-6">

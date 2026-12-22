@@ -2,8 +2,9 @@ import { NextResponse } from "next/server";
 import { z } from "zod";
 import { start } from "workflow/api";
 import { prisma } from "@/lib/db";
-import { ensureBootstrapData, requireAuth } from "@/lib/auth";
+import { ensureBootstrapData, requireAuthOrApiToken } from "@/lib/auth";
 import { loadSettings } from "@/lib/settings";
+import { recordAuditLog } from "@/lib/audit";
 import { generateEnterpriseAppWorkflow } from "@/workflows/generate-app";
 import { extractGithubRepoPath, importGithubRepository } from "@/lib/delivery/github-api";
 import { buildVerificationScorecard } from "@/lib/codegen/security-scan";
@@ -39,6 +40,7 @@ const architectureInputSchema = z
 const createProjectSchema = z.object({
   projectName: z.string().trim().min(2, "Project name must be at least 2 characters.").max(120),
   inputMode: z.enum(["prompt", "enterprise_architecture", "import"]).default("prompt"),
+  workspaceTopology: z.enum(["single_service", "monorepo"]).default("single_service"),
   description: z.string().max(40_000).default(""),
   architectureInput: architectureInputSchema,
   language: z.enum(["typescript", "go", "python", "java", "csharp", "cpp"]).default("typescript"),
@@ -53,7 +55,7 @@ const createProjectSchema = z.object({
 });
 
 export async function GET(request: Request) {
-  const auth = requireAuth(request);
+  const auth = await requireAuthOrApiToken(request);
   if ("errorResponse" in auth) return auth.errorResponse;
 
   await ensureBootstrapData();
@@ -109,7 +111,7 @@ export async function GET(request: Request) {
 }
 
 export async function POST(request: Request) {
-  const auth = requireAuth(request, ["admin", "developer", "user"]);
+  const auth = await requireAuthOrApiToken(request, ["admin", "developer", "user"]);
   if ("errorResponse" in auth) return auth.errorResponse;
 
   const limited = await enforceRateLimit(request, "create-project", 15, 60, auth.user.id);
@@ -243,6 +245,7 @@ export async function POST(request: Request) {
         id: projectId,
         name: data.projectName,
         inputMode: data.inputMode,
+        workspaceTopology: data.workspaceTopology,
         description: data.description,
         architectureInputJson: data.architectureInput ? JSON.stringify(data.architectureInput) : null,
         programmingLanguage: data.language,
@@ -252,6 +255,7 @@ export async function POST(request: Request) {
         autopilot: data.autopilot,
         vcsRepoUrl: data.vcsRepoUrl || null,
         budgetUsd: effectiveBudget,
+        createdByUserId: auth.user.id,
         tenantId: effectiveTenantId,
         agentRun: {
           create: {
@@ -274,6 +278,21 @@ export async function POST(request: Request) {
     await prisma.agentRun.update({
       where: { projectId },
       data: { workflowRunId: wfRun.runId },
+    });
+
+    await recordAuditLog({
+      actorId: auth.user.id,
+      actorEmail: auth.user.email,
+      action: "CREATE_PROJECT",
+      resourceType: "project",
+      resourceId: projectId,
+      metadata: {
+        inputMode: data.inputMode,
+        workspaceTopology: data.workspaceTopology,
+        language: data.language,
+        autopilot: data.autopilot,
+      },
+      request,
     });
 
     return NextResponse.json({ projectId, workflowRunId: wfRun.runId, status: "PLANNING" }, { status: 201 });

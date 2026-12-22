@@ -46,7 +46,12 @@ import {
   validateImportsAndManifests,
 } from "../codegen/quality-gates";
 import { verifySameOrigin } from "../rate-limit";
-import { signSessionToken, verifySessionToken } from "../auth";
+import { hashApiToken, signSessionToken, verifySessionToken } from "../auth";
+import { rankKnowledgeDocs } from "../knowledge";
+import { verifyGithubWebhookSignature } from "@/app/api/webhooks/github/route";
+import { parseOpenApiEndpoints } from "@/components/OpenApiExplorer";
+import { extractMermaidBlocks } from "@/components/MermaidDiagram";
+import crypto from "crypto";
 
 describe("Security Vault & Crypto", () => {
   it("encrypts and decrypts secrets using AES-256-GCM", () => {
@@ -411,5 +416,75 @@ describe("Specialized Personas & Deterministic Quality Gates", () => {
     expect(trace.coveredInTests).toBe(1);
     expect(trace.missingIds).toEqual(["FR-002"]);
     expect(trace.coveragePct).toBe(67);
+  });
+});
+
+describe("25 Personas, Knowledge RAG, Webhooks, OpenAPI & Mermaid Extractors", () => {
+  it("registers all 25 unique enterprise personas", () => {
+    const ids = new Set(PERSONAS.map((p) => p.id));
+    expect(PERSONAS.length).toBe(25);
+    expect(ids.size).toBe(25);
+    expect(ids.has("red_team_pentester")).toBe(true);
+    expect(ids.has("performance_engineer")).toBe(true);
+    expect(ids.has("migration_engineer")).toBe(true);
+    expect(ids.has("ai_systems_engineer")).toBe(true);
+    expect(ids.has("a11y_i18n_specialist")).toBe(true);
+    expect(ids.has("supply_chain_auditor")).toBe(true);
+    expect(ids.has("incident_runbook_author")).toBe(true);
+    expect(ids.has("event_integration_architect")).toBe(true);
+  });
+
+  it("ranks relevant Enterprise Knowledge Base documents by BM25 score", () => {
+    const docs = [
+      {
+        id: "d1",
+        title: "Acme Go Auth SDK",
+        category: "sdk",
+        tags: "go, jwt, rbac",
+        content: "Use acme/auth middleware for JWT bearer token verification in Go services.",
+      },
+      {
+        id: "d2",
+        title: "Frontend Tailwind Tokens",
+        category: "template",
+        tags: "react, css",
+        content: "Button colors and typography spacing rules.",
+      },
+    ];
+    const ranked = rankKnowledgeDocs("Build a Go service with JWT RBAC auth", docs, 2);
+    expect(ranked[0]?.id).toBe("d1");
+    expect(ranked[0]?.score).toBeGreaterThan(0);
+  });
+
+  it("verifies GitHub HMAC-SHA256 webhook signatures in constant time", () => {
+    const body = JSON.stringify({ action: "completed" });
+    const secret = "whsec_test_secret";
+    const validSig =
+      "sha256=" + crypto.createHmac("sha256", secret).update(body, "utf-8").digest("hex");
+    expect(verifyGithubWebhookSignature(body, validSig, secret)).toBe(true);
+    expect(verifyGithubWebhookSignature(body, "sha256=deadbeef", secret)).toBe(false);
+    expect(verifyGithubWebhookSignature(body, null, secret)).toBe(false);
+  });
+
+  it("parses OpenAPI 3.1 endpoints, extracts Mermaid blocks, and hashes API tokens", () => {
+    const yaml = `openapi: 3.1.0
+info:
+  title: Treasury API
+  version: 1.0.0
+paths:
+  /v1/invoices:
+    get:
+      summary: List tenant invoices
+    post:
+      summary: Create idempotent invoice
+`;
+    const parsed = parseOpenApiEndpoints(yaml);
+    expect(parsed.title).toBe("Treasury API");
+    expect(parsed.endpoints).toHaveLength(2);
+    expect(parsed.endpoints[0]).toMatchObject({ method: "GET", path: "/v1/invoices" });
+
+    const md = "# Arch\n```mermaid\nflowchart TD\n  A --> B\n```\n";
+    expect(extractMermaidBlocks(md)).toHaveLength(1);
+    expect(hashApiToken("vk_live_abc")).toHaveLength(64);
   });
 });

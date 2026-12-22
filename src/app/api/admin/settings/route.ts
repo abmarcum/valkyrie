@@ -2,6 +2,7 @@ import { NextResponse } from "next/server";
 import { z } from "zod";
 import { ensureBootstrapData, requireAuth } from "@/lib/auth";
 import { loadSettings, saveSettingsUpdate, serializePublicSettings } from "@/lib/settings";
+import { recordAuditLog } from "@/lib/audit";
 
 const updateSchema = z.object({
   selectedProvider: z.enum(["anthropic", "google", "openai"]).optional(),
@@ -10,11 +11,15 @@ const updateSchema = z.object({
   googleApiKey: z.string().max(400).optional(),
   openaiApiKey: z.string().max(400).optional(),
   githubToken: z.string().max(400).optional(),
+  githubWebhookSecret: z.string().max(400).optional(),
+  vercelDeployToken: z.string().max(400).optional(),
+  vercelTeamId: z.string().max(120).optional(),
   fallbackProviders: z.array(z.enum(["anthropic", "google", "openai"])).optional(),
   defaultRunBudgetUsd: z.number().min(0).max(10000).optional(),
   sandboxEnabled: z.boolean().optional(),
   sandboxImage: z.string().max(300).optional(),
   orgPlaybook: z.string().max(20_000).optional(),
+  requireTwoPersonPr: z.boolean().optional(),
 });
 
 export async function GET(request: Request) {
@@ -41,6 +46,20 @@ export async function POST(request: Request) {
 
   await ensureBootstrapData();
   const updated = await saveSettingsUpdate(parsed.data);
+  await recordAuditLog({
+    actorId: auth.user.id,
+    actorEmail: auth.user.email,
+    action: "UPDATE_VAULT_SETTINGS",
+    resourceType: "system_setting",
+    resourceId: "global",
+    metadata: {
+      provider: updated.selectedProvider,
+      model: updated.selectedModel,
+      sandboxEnabled: updated.sandboxEnabled,
+      requireTwoPersonPr: updated.requireTwoPersonPr,
+    },
+    request,
+  });
   return NextResponse.json({
     success: true,
     settings: serializePublicSettings(updated),

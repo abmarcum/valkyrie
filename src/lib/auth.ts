@@ -1,3 +1,4 @@
+import crypto from "crypto";
 import jwt from "jsonwebtoken";
 import { NextResponse } from "next/server";
 import { prisma } from "./db";
@@ -145,6 +146,68 @@ export function requireAuth(
  * Quick login defaults to FALSE in production (must explicitly set ENABLE_QUICK_LOGIN=true),
  * and defaults to TRUE in local development for zero-friction onboarding.
  */
+export function isOidcConfigured(): boolean {
+  return Boolean(
+    process.env.OIDC_ISSUER_URL &&
+      process.env.OIDC_CLIENT_ID &&
+      process.env.OIDC_CLIENT_SECRET
+  );
+}
+
+export function hashApiToken(rawToken: string): string {
+  return crypto.createHash("sha256").update(rawToken).digest("hex");
+}
+
+/**
+ * Resolves either a JWT session (Bearer / HttpOnly cookie) OR a revocable DB API token (`vk_live_...`).
+ */
+export async function requireAuthOrApiToken(
+  request: Request,
+  allowedRoles?: UserRole[]
+): Promise<{ user: SessionUser } | { errorResponse: NextResponse }> {
+  const authHeader = request.headers.get("authorization");
+  if (authHeader && authHeader.startsWith("Bearer vk_live_")) {
+    const rawToken = authHeader.slice(7).trim();
+    const tokenHash = hashApiToken(rawToken);
+    const record = await prisma.apiToken.findUnique({
+      where: { tokenHash },
+      include: { user: true },
+    });
+    if (
+      !record ||
+      record.revokedAt ||
+      (record.expiresAt && record.expiresAt.getTime() <= Date.now())
+    ) {
+      return {
+        errorResponse: NextResponse.json({ error: "Unauthorized: Invalid or revoked API token." }, { status: 401 }),
+      };
+    }
+    void prisma.apiToken
+      .update({ where: { id: record.id }, data: { lastUsedAt: new Date() } })
+      .catch(() => {});
+
+    const sessionUser: SessionUser = {
+      id: record.user.id,
+      email: record.user.email,
+      username: record.user.email.split("@")[0],
+      name: record.user.name || record.user.email.split("@")[0],
+      role: (VALID_ROLES.has(record.user.role as UserRole) ? record.user.role : "developer") as UserRole,
+      tenantId: record.user.tenantId,
+    };
+    if (allowedRoles && !allowedRoles.includes(sessionUser.role)) {
+      return {
+        errorResponse: NextResponse.json(
+          { error: `Forbidden: Role '${sessionUser.role}' does not have permission for this action.` },
+          { status: 403 }
+        ),
+      };
+    }
+    return { user: sessionUser };
+  }
+
+  return requireAuth(request, allowedRoles);
+}
+
 export function isQuickLoginEnabled(): boolean {
   const explicit = process.env.ENABLE_QUICK_LOGIN?.trim().toLowerCase();
   if (explicit === "true" || explicit === "1") return true;

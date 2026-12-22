@@ -1,5 +1,6 @@
 import { prisma } from "@/lib/db";
 import { loadSettings } from "@/lib/settings";
+import { retrieveKnowledgeContext } from "@/lib/knowledge";
 import {
   buildPersonaSystemPrompt,
   formatEnterpriseSpecification,
@@ -43,7 +44,7 @@ import { runSandboxVerification } from "@/lib/delivery/sandbox";
 import { pushFilesAndCreatePr } from "@/lib/delivery/github-api";
 import { isValidFilePath, normalizeVirtualPath } from "@/lib/codegen/path-safety";
 
-async function getRuntimeContext(): Promise<{
+async function getRuntimeContext(modelOverrideJson?: string | null): Promise<{
   config: ProviderConfig;
   sandboxEnabled: boolean;
   githubToken: string;
@@ -51,10 +52,27 @@ async function getRuntimeContext(): Promise<{
   overrides: Awaited<ReturnType<typeof loadPersonaOverridesMap>>;
 }> {
   const [settings, overrides] = await Promise.all([loadSettings(), loadPersonaOverridesMap()]);
+  let provider = settings.selectedProvider;
+  let model = settings.selectedModel;
+
+  if (modelOverrideJson) {
+    try {
+      const parsed = JSON.parse(modelOverrideJson) as { provider?: string; model?: string };
+      if (parsed.provider === "anthropic" || parsed.provider === "google" || parsed.provider === "openai") {
+        provider = parsed.provider;
+      }
+      if (typeof parsed.model === "string" && parsed.model.trim()) {
+        model = parsed.model.trim();
+      }
+    } catch {
+      // ignore invalid override
+    }
+  }
+
   return {
     config: {
-      provider: settings.selectedProvider,
-      model: settings.selectedModel,
+      provider,
+      model,
       anthropicApiKey: settings.anthropicApiKey,
       googleApiKey: settings.googleApiKey,
       openaiApiKey: settings.openaiApiKey,
@@ -141,7 +159,19 @@ export async function runPlanningStageStep(projectId: string): Promise<{
     architectureInput: eaInput,
   });
 
-  const { config, orgPlaybook, overrides } = await getRuntimeContext();
+  const { config, orgPlaybook, overrides } = await getRuntimeContext(project.modelOverrideJson);
+
+  // Retrieve relevant Enterprise Knowledge Base docs / Golden Templates (RAG)
+  const kb = await retrieveKnowledgeContext(project.tenantId, brief, 3);
+  const fullBrief = kb.formattedContext ? `${brief}\n\n${kb.formattedContext}` : brief;
+  if (kb.matches.length > 0) {
+    await appendRunLog(
+      projectId,
+      "Knowledge Base",
+      `Injected ${kb.matches.length} Golden Template / Knowledge doc(s): ${kb.matches.map((m) => m.title).join(", ")}.`,
+      "info"
+    );
+  }
 
   // 1a. Optional Enterprise Architect ADR normalization (when in EA mode)
   let adrText = "";
@@ -160,7 +190,7 @@ export async function runPlanningStageStep(projectId: string): Promise<{
     const adrRes = await callLlmText({
       config,
       systemPrompt: eaPersona.systemPrompt,
-      userPrompt: `${brief}\n\nGenerate docs/adr/0001-enterprise-architecture.md with numbered architectural invariants (INV-001..).`,
+      userPrompt: `${fullBrief}\n\nGenerate docs/adr/0001-enterprise-architecture.md with numbered architectural invariants (INV-001..).`,
       temperature: eaPersona.temperature,
       tier: eaPersona.tier,
     });
@@ -193,7 +223,7 @@ export async function runPlanningStageStep(projectId: string): Promise<{
   const prdRes = await callLlmText({
     config,
     systemPrompt: pmPersona.systemPrompt,
-    userPrompt: `${brief}${adrText ? `\n\n## Enterprise ADR Invariants\n${adrText.slice(0, 6000)}` : ""}\n\nGenerate docs/prd.md.`,
+    userPrompt: `${fullBrief}${adrText ? `\n\n## Enterprise ADR Invariants\n${adrText.slice(0, 6000)}` : ""}\n\nGenerate docs/prd.md.`,
     temperature: pmPersona.temperature,
     tier: pmPersona.tier,
   });
@@ -242,21 +272,41 @@ export async function runPlanningStageStep(projectId: string): Promise<{
     orgPlaybook,
     upgradeReasoning: isEaMode || hasCompliance,
   });
+  const eventPersona = buildPersonaSystemPrompt("event_integration_architect", {
+    override: overrides.get("event_integration_architect"),
+    orgPlaybook,
+  });
+  const aiPersona = buildPersonaSystemPrompt("ai_systems_engineer", {
+    override: overrides.get("ai_systems_engineer"),
+    orgPlaybook,
+  });
+
+  const needsEvents =
+    eventPersona.enabled &&
+    (eaInput?.architectureStyle === "event_driven" ||
+      eaInput?.architectureStyle === "microservices" ||
+      /\b(webhook|kafka|rabbitmq|pubsub|event[- ]driven|message queue|outbox|asyncapi)\b/i.test(fullBrief));
+
+  const needsAi =
+    aiPersona.enabled &&
+    /\b(llm|rag|vector|pgvector|embedding|ai agent|generative ai|machine learning|openai|anthropic|gemini)\b/i.test(
+      fullBrief
+    );
 
   const sharedContext = [
-    brief,
+    fullBrief,
     adrText ? `\n## Enterprise ADR\n${adrText.slice(0, 5000)}` : "",
     `\n## Approved PRD\n${prdRes.text.slice(0, 12_000)}`,
   ]
     .filter(Boolean)
     .join("\n");
 
-  const [archRes, apiRes, dataRes, uiRes, secRes] = await Promise.all([
+  const [archRes, apiRes, dataRes, uiRes, secRes, eventRes, aiRes] = await Promise.all([
     callLlmText({
       config,
       systemPrompt: archPersona.systemPrompt,
       cacheablePrefix: sharedContext,
-      userPrompt: `Produce docs/architecture.md for this ${project.programmingLanguage} enterprise application targeting ${project.deployTarget} and ${project.dbPlatform}.`,
+      userPrompt: `Produce docs/architecture.md for this ${project.programmingLanguage} (${project.workspaceTopology}) enterprise application targeting ${project.deployTarget} and ${project.dbPlatform}.`,
       temperature: archPersona.temperature,
       tier: archPersona.tier,
     }),
@@ -294,9 +344,29 @@ export async function runPlanningStageStep(projectId: string): Promise<{
       temperature: secPersona.temperature,
       tier: secPersona.tier,
     }),
+    needsEvents
+      ? callLlmText({
+          config,
+          systemPrompt: eventPersona.systemPrompt,
+          cacheablePrefix: sharedContext,
+          userPrompt: `Produce canonical AsyncAPI 3.0 YAML (docs/asyncapi.yaml) for '${project.name}'.`,
+          temperature: eventPersona.temperature,
+          tier: eventPersona.tier,
+        })
+      : Promise.resolve(null),
+    needsAi
+      ? callLlmText({
+          config,
+          systemPrompt: aiPersona.systemPrompt,
+          cacheablePrefix: sharedContext,
+          userPrompt: `Produce the AI/LLM architecture and golden eval suite separated by '## <path>' headers:\n## docs/ai_architecture.md\n## evals/cases.json`,
+          temperature: aiPersona.temperature,
+          tier: aiPersona.tier,
+        })
+      : Promise.resolve(null),
   ]);
 
-  const tokenBatch = [archRes, apiRes, dataRes, uiRes, secRes]
+  const tokenBatch = [archRes, apiRes, dataRes, uiRes, secRes, eventRes, aiRes]
     .filter((r): r is NonNullable<typeof r> => Boolean(r))
     .map((r) => ({
       provider: r.providerUsed,
@@ -306,6 +376,8 @@ export async function runPlanningStageStep(projectId: string): Promise<{
   await recordBatchTokenUsage(projectId, tokenBatch);
 
   const openApiClean = apiRes ? stripCodeFences(apiRes.text) : "";
+  const asyncApiClean = eventRes ? stripCodeFences(eventRes.text) : "";
+  const aiFiles = aiRes ? parseMultiFileMarkdown(aiRes.text) : [];
 
   await Promise.all([
     upsertProjectFile({ projectId, filePath: "docs/architecture.md", content: archRes.text.trim() + "\n", agent: "Software Architect", reason: "Initial system architecture", role: "docs" }),
@@ -321,6 +393,28 @@ export async function runPlanningStageStep(projectId: string): Promise<{
           }),
         ]
       : []),
+    ...(asyncApiClean
+      ? [
+          upsertProjectFile({
+            projectId,
+            filePath: "docs/asyncapi.yaml",
+            content: asyncApiClean,
+            agent: "Event & Integration Architect",
+            reason: "AsyncAPI 3.0 event contract",
+            role: "docs",
+          }),
+        ]
+      : []),
+    ...aiFiles.map((f) =>
+      upsertProjectFile({
+        projectId,
+        filePath: f.path,
+        content: f.content,
+        agent: "AI / LLM Systems Engineer",
+        reason: "AI architecture & eval dataset",
+        role: f.path.endsWith(".json") ? "test" : "docs",
+      })
+    ),
     upsertProjectFile({ projectId, filePath: "docs/database.md", content: dataRes.text.trim() + "\n", agent: "Data Architect", reason: "Initial data architecture", role: "docs" }),
     upsertProjectFile({ projectId, filePath: "docs/ui_ux.md", content: uiRes.text.trim() + "\n", agent: "UI/UX Designer", reason: "Initial UI/UX spec", role: "docs" }),
     upsertProjectFile({ projectId, filePath: "docs/security_threat_model.md", content: secRes.text.trim() + "\n", agent: "Security Engineer", reason: "Initial threat model", role: "docs" }),
@@ -333,9 +427,11 @@ export async function runPlanningStageStep(projectId: string): Promise<{
     language: project.programmingLanguage,
     projectName: project.name,
     scopeInstruction: instruction,
+    workspaceTopology: project.workspaceTopology,
     prd: prdRes.text,
     architecture: archRes.text,
     openapi: openApiClean || undefined,
+    asyncapi: asyncApiClean || undefined,
     database: dataRes.text,
     ui: uiRes.text,
     security: secRes.text,
@@ -519,7 +615,7 @@ export async function synthesizeWaveStep(params: {
     .filter(Boolean)
     .join("\n");
 
-  const { config, orgPlaybook, overrides } = await getRuntimeContext();
+  const { config, orgPlaybook, overrides } = await getRuntimeContext(project.modelOverrideJson);
 
   await appendRunLog(
     projectId,
@@ -655,7 +751,7 @@ export async function runCodeReviewAndComplianceStep(projectId: string): Promise
   const project = await prisma.project.findUnique({ where: { id: projectId } });
   if (!project) throw new Error(`Project '${projectId}' not found.`);
 
-  const { config, orgPlaybook, overrides } = await getRuntimeContext();
+  const { config, orgPlaybook, overrides } = await getRuntimeContext(project.modelOverrideJson);
   const reviewerCfg = buildPersonaSystemPrompt("code_reviewer", {
     language: project.programmingLanguage,
     override: overrides.get("code_reviewer"),
@@ -756,6 +852,131 @@ export async function runCodeReviewAndComplianceStep(projectId: string): Promise
     });
     complianceGenerated = true;
     await appendRunLog(projectId, "Compliance Auditor", "Published docs/compliance_evidence.md.", "success");
+  }
+
+  // Parallel Conditional Specialists: Supply-Chain SBOM, Red-Team Pentester, and Accessibility/i18n
+  const supplyCfg = buildPersonaSystemPrompt("supply_chain_auditor", {
+    override: overrides.get("supply_chain_auditor"),
+    orgPlaybook,
+  });
+  const redTeamCfg = buildPersonaSystemPrompt("red_team_pentester", {
+    language: project.programmingLanguage,
+    override: overrides.get("red_team_pentester"),
+    orgPlaybook,
+  });
+  const a11yCfg = buildPersonaSystemPrompt("a11y_i18n_specialist", {
+    override: overrides.get("a11y_i18n_specialist"),
+    orgPlaybook,
+  });
+
+  const uiDoc = files.find((f) => f.path === "docs/ui_ux.md")?.content || "";
+  const hasUi = Boolean(uiDoc && !uiDoc.includes("[NO_UI_REQUIRED]"));
+  const manifests = files
+    .filter((f) => f.role === "config")
+    .map((f) => `### ${f.path}\n${f.content.slice(0, 2000)}`)
+    .join("\n\n");
+  const handlersContext = files
+    .filter((f) => f.role === "handler" || f.role === "service")
+    .slice(0, 8)
+    .map((f) => `### ${f.path}\n${extractPublicSignatures(f.path, f.content).slice(0, 1200)}`)
+    .join("\n\n");
+
+  const redTeamExt =
+    project.programmingLanguage === "go"
+      ? "tests/security/red_team_security_test.go"
+      : project.programmingLanguage === "python"
+        ? "tests/security/test_red_team_security.py"
+        : project.programmingLanguage === "java"
+          ? "src/test/java/com/valkyrie/RedTeamSecurityTests.java"
+          : "tests/security/red_team_security.test.ts";
+
+  const reviewBudget = await checkProjectBudget(projectId);
+  if (reviewBudget.allowed) {
+    const [supplyRes, redTeamRes, a11yRes] = await Promise.all([
+      supplyCfg.enabled
+        ? callLlmText({
+            config,
+            systemPrompt: supplyCfg.systemPrompt,
+            userPrompt: `Audit dependency manifests for '${project.name}' (${project.programmingLanguage}) and output:\n## .github/dependabot.yml\n## docs/sbom_policy.md\n\nManifests:\n${manifests.slice(0, 6000)}`,
+            temperature: supplyCfg.temperature,
+            tier: supplyCfg.tier,
+          })
+        : Promise.resolve(null),
+      redTeamCfg.enabled
+        ? callLlmText({
+            config,
+            systemPrompt: redTeamCfg.systemPrompt,
+            userPrompt: `Write adversarial security regression tests in '${redTeamExt}' for '${project.name}' (${project.programmingLanguage}) testing IDOR, forged JWT, RBAC bypass, and SQLi/XSS rejection.\n\nHandlers & Services:\n${handlersContext.slice(0, 8000)}`,
+            temperature: redTeamCfg.temperature,
+            tier: redTeamCfg.tier,
+          })
+        : Promise.resolve(null),
+      a11yCfg.enabled && hasUi
+        ? callLlmText({
+            config,
+            systemPrompt: a11yCfg.systemPrompt,
+            userPrompt: `Review UI spec and produce:\n## locales/en.json\n## docs/accessibility_i18n.md\n\nUI Spec:\n${uiDoc.slice(0, 4000)}`,
+            temperature: a11yCfg.temperature,
+            tier: a11yCfg.tier,
+          })
+        : Promise.resolve(null),
+    ]);
+
+    await recordBatchTokenUsage(
+      projectId,
+      [supplyRes, redTeamRes, a11yRes]
+        .filter((r): r is NonNullable<typeof r> => Boolean(r))
+        .map((r) => ({
+          provider: r.providerUsed,
+          promptTokens: r.inputTokens,
+          completionTokens: r.outputTokens,
+        }))
+    );
+
+    const supplyFiles = supplyRes ? parseMultiFileMarkdown(supplyRes.text) : [];
+    const a11yFiles = a11yRes ? parseMultiFileMarkdown(a11yRes.text) : [];
+
+    await Promise.all([
+      ...supplyFiles.map((f) =>
+        upsertProjectFile({
+          projectId,
+          filePath: f.path,
+          content: f.content,
+          agent: "Supply-Chain & SBOM Auditor",
+          reason: "Dependabot & SBOM supply-chain policy",
+          role: f.path.endsWith(".md") ? "docs" : "infra",
+        })
+      ),
+      ...(redTeamRes
+        ? [
+            upsertProjectFile({
+              projectId,
+              filePath: redTeamExt,
+              content: stripCodeFences(redTeamRes.text),
+              agent: "Red-Team Penetration Tester",
+              reason: "Adversarial security regression test suite",
+              role: "test",
+            }),
+          ]
+        : []),
+      ...a11yFiles.map((f) =>
+        upsertProjectFile({
+          projectId,
+          filePath: f.path,
+          content: f.content,
+          agent: "Accessibility & i18n Specialist",
+          reason: "WCAG 2.2 AA audit & en.json locale bundle",
+          role: f.path.endsWith(".json") ? "ui" : "docs",
+        })
+      ),
+    ]);
+
+    await appendRunLog(
+      projectId,
+      "Red-Team & Supply-Chain",
+      `Generated Dependabot/SBOM policy${redTeamRes ? `, Red-Team tests (${redTeamExt})` : ""}${a11yRes ? ", and WCAG/i18n bundle" : ""}.`,
+      "success"
+    );
   }
 
   return { qualityStatus: quality.status, complianceGenerated };
@@ -956,7 +1177,7 @@ export async function generateSreAndDocsStep(projectId: string): Promise<void> {
       ? envAudit.detectedVars.join(", ")
       : "PORT, DATABASE_URL, JWT_SECRET";
 
-  const { config, orgPlaybook, overrides } = await getRuntimeContext();
+  const { config, orgPlaybook, overrides } = await getRuntimeContext(project.modelOverrideJson);
   const srePersona = buildPersonaSystemPrompt("sre", {
     override: overrides.get("sre"),
     orgPlaybook,
@@ -969,8 +1190,25 @@ export async function generateSreAndDocsStep(projectId: string): Promise<void> {
     override: overrides.get("tech_writer"),
     orgPlaybook,
   });
+  const perfPersona = buildPersonaSystemPrompt("performance_engineer", {
+    override: overrides.get("performance_engineer"),
+    orgPlaybook,
+  });
+  const migPersona = buildPersonaSystemPrompt("migration_engineer", {
+    override: overrides.get("migration_engineer"),
+    orgPlaybook,
+  });
+  const runbookPersona = buildPersonaSystemPrompt("incident_runbook_author", {
+    override: overrides.get("incident_runbook_author"),
+    orgPlaybook,
+  });
 
-  const [sreRes, obsRes, docsRes] = await Promise.all([
+  const dbDocText = files.find((f) => f.path === "docs/database.md")?.content || "";
+  const needsMigrations =
+    migPersona.enabled && project.dbPlatform !== "none" && !dbDocText.includes("[NO_DATABASE_REQUIRED]");
+  const needsPerf = perfPersona.enabled && project.projectScope !== "small";
+
+  const [sreRes, obsRes, docsRes, perfRes, migRes, runbookRes] = await Promise.all([
     callLlmText({
       config,
       systemPrompt: srePersona.systemPrompt,
@@ -1037,11 +1275,38 @@ Output EXACTLY these 3 files separated by '## <path>' headers:
       temperature: writerPersona.temperature,
       tier: writerPersona.tier,
     }),
+    needsPerf
+      ? callLlmText({
+          config,
+          systemPrompt: perfPersona.systemPrompt,
+          userPrompt: `Generate k6 load tests and performance tuning notes for '${project.name}' based on OpenAPI:\n${openApi.slice(0, 3500)}\n\nOutput:\n## tests/load/k6-smoke.js\n## docs/performance_plan.md`,
+          temperature: perfPersona.temperature,
+          tier: perfPersona.tier,
+        })
+      : Promise.resolve(null),
+    needsMigrations
+      ? callLlmText({
+          config,
+          systemPrompt: migPersona.systemPrompt,
+          userPrompt: `Generate zero-downtime up/down SQL migrations and rollout guide for '${project.name}' (${project.dbPlatform}) matching docs/database.md:\n${dbDocText.slice(0, 4500)}\n\nOutput:\n## migrations/0001_init.up.sql\n## migrations/0001_init.down.sql\n## docs/migration_plan.md`,
+          temperature: migPersona.temperature,
+          tier: migPersona.tier,
+        })
+      : Promise.resolve(null),
+    runbookPersona.enabled
+      ? callLlmText({
+          config,
+          systemPrompt: runbookPersona.systemPrompt,
+          userPrompt: `Generate an operational incident response runbook (docs/runbooks/incident-response.md) for '${project.name}' (${project.programmingLanguage}, cloud: ${project.deployTarget}, db: ${project.dbPlatform}) covering rollback, DB recovery, secret rotation, and alert triage.`,
+          temperature: runbookPersona.temperature,
+          tier: runbookPersona.tier,
+        })
+      : Promise.resolve(null),
   ]);
 
   await recordBatchTokenUsage(
     projectId,
-    [sreRes, obsRes, docsRes]
+    [sreRes, obsRes, docsRes, perfRes, migRes, runbookRes]
       .filter((r): r is NonNullable<typeof r> => Boolean(r))
       .map((r) => ({
         provider: r.providerUsed,
@@ -1053,6 +1318,8 @@ Output EXACTLY these 3 files separated by '## <path>' headers:
   const sreFiles = parseMultiFileMarkdown(sreRes.text);
   const obsFiles = obsRes ? parseMultiFileMarkdown(obsRes.text) : [];
   const docFiles = parseMultiFileMarkdown(docsRes.text);
+  const perfFiles = perfRes ? parseMultiFileMarkdown(perfRes.text) : [];
+  const migFiles = migRes ? parseMultiFileMarkdown(migRes.text) : [];
 
   await Promise.all([
     ...sreFiles.map((f) =>
@@ -1085,6 +1352,38 @@ Output EXACTLY these 3 files separated by '## <path>' headers:
         role: f.path === ".env.example" ? "config" : "docs",
       })
     ),
+    ...perfFiles.map((f) =>
+      upsertProjectFile({
+        projectId,
+        filePath: f.path,
+        content: f.content,
+        agent: "Performance & Load Engineer",
+        reason: "k6 load test & performance plan",
+        role: f.path.endsWith(".md") ? "docs" : "test",
+      })
+    ),
+    ...migFiles.map((f) =>
+      upsertProjectFile({
+        projectId,
+        filePath: f.path,
+        content: f.content,
+        agent: "Data Migration Specialist",
+        reason: "Expand/contract SQL migrations",
+        role: f.path.endsWith(".md") ? "docs" : "schema",
+      })
+    ),
+    ...(runbookRes
+      ? [
+          upsertProjectFile({
+            projectId,
+            filePath: "docs/runbooks/incident-response.md",
+            content: runbookRes.text.trim() + "\n",
+            agent: "Incident Response & Runbook Author",
+            reason: "Operational incident response runbook",
+            role: "docs",
+          }),
+        ]
+      : []),
   ]);
 
   // Refresh final verification scorecard (now with .env.example & complete files!)
@@ -1301,4 +1600,66 @@ export async function runSpecRevisionStep(projectId: string, feedback: string): 
   );
 
   return { modifiedFiles: loopRes.modifiedFiles, waveCount: waves.length };
+}
+
+/**
+ * Loads persisted checkpoint so a paused/failed/budget-exceeded run resumes from its next incomplete wave.
+ */
+export async function loadResumePlanStep(projectId: string): Promise<{
+  hasContract: boolean;
+  completedWaves: number[];
+  waves: ContractFileSpec[][];
+  moduleName: string;
+  sharedContracts: string;
+}> {
+  "use step";
+
+  const project = await prisma.project.findUnique({
+    where: { id: projectId },
+    include: { agentRun: true },
+  });
+  if (!project) throw new Error(`Project '${projectId}' not found.`);
+
+  const files = await loadAllProjectFiles(projectId);
+  const contractFile = files.find((f) => f.path === "docs/contract.json");
+  if (!contractFile) {
+    return { hasContract: false, completedWaves: [], waves: [], moduleName: "", sharedContracts: "" };
+  }
+
+  let completedWaves: number[] = [];
+  if (project.agentRun?.checkpointJson) {
+    try {
+      const cp = JSON.parse(project.agentRun.checkpointJson);
+      if (Array.isArray(cp.completedWaves)) {
+        completedWaves = cp.completedWaves.filter((n: unknown): n is number => typeof n === "number");
+      }
+    } catch {
+      completedWaves = [];
+    }
+  }
+
+  const { maxFiles } = getScopeMaxFiles(project.projectScope);
+  const contract = parseArchitectureContract(
+    contractFile.content,
+    project.programmingLanguage,
+    project.name,
+    maxFiles
+  );
+  const waves = buildTopologicalWaves(contract.files);
+
+  await appendRunLog(
+    projectId,
+    "System",
+    `Resuming workflow from checkpoint (${completedWaves.length}/${waves.length} waves already completed).`,
+    "info",
+    "GENERATING"
+  );
+
+  return {
+    hasContract: true,
+    completedWaves,
+    waves,
+    moduleName: contract.moduleName,
+    sharedContracts: contract.sharedContracts,
+  };
 }

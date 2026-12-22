@@ -7,6 +7,7 @@ import { useRouter } from "next/navigation";
 export default function LoginPage() {
   const router = useRouter();
   const [quickEnabled, setQuickEnabled] = useState(true);
+  const [oidcEnabled, setOidcEnabled] = useState(false);
   const [authMode, setAuthMode] = useState<"quick" | "password">("quick");
   const [email, setEmail] = useState("admin");
   const [password, setPassword] = useState("");
@@ -24,6 +25,9 @@ export default function LoginPage() {
         if (data.quickLoginEnabled === false) {
           setQuickEnabled(false);
           setAuthMode("password");
+        }
+        if (data.oidcEnabled) {
+          setOidcEnabled(true);
         }
       })
       .catch(() => {});
@@ -172,6 +176,17 @@ export default function LoginPage() {
               {submitting ? "Signing in…" : authMode === "quick" ? "Continue to Studio" : "Sign In"}
             </button>
           </form>
+
+          {oidcEnabled && (
+            <div className="pt-2 border-t border-black/[0.06]">
+              <a
+                href="/api/auth/oidc/login"
+                className="w-full flex items-center justify-center py-3 rounded-full bg-[#1D1D1F] hover:bg-black text-white text-xs font-semibold transition-all"
+              >
+                Sign in with Enterprise OIDC SSO
+              </a>
+            </div>
+          )}
 
           {authMode === "quick" && (
             <p className="text-[11px] text-[#86868B] text-center leading-relaxed">

@@ -8,43 +8,95 @@ generator client {
 }
 
 model Tenant {
-  id               String    @id @default(uuid())
+  id               String         @id @default(uuid())
   name             String
   monthlyBudgetUsd Float?
-  createdAt        DateTime  @default(now())
-  updatedAt        DateTime  @updatedAt
+  createdAt        DateTime       @default(now())
+  updatedAt        DateTime       @updatedAt
   users            User[]
   projects         Project[]
+  knowledgeDocs    KnowledgeDoc[]
+  benchmarks       BenchmarkRun[]
 }
 
 model User {
-  id           String   @id @default(uuid())
-  email        String   @unique
+  id           String     @id @default(uuid())
+  email        String     @unique
   name         String?
   passwordHash String?
-  role         String   @default("developer") // admin, developer, user, viewer
+  role         String     @default("developer") // admin, developer, user, viewer
   tenantId     String
-  tenant       Tenant   @relation(fields: [tenantId], references: [id], onDelete: Cascade)
+  tenant       Tenant     @relation(fields: [tenantId], references: [id], onDelete: Cascade)
+  apiTokens    ApiToken[]
+  createdAt    DateTime   @default(now())
+  updatedAt    DateTime   @updatedAt
+
+  @@index([tenantId])
+}
+
+model ApiToken {
+  id         String    @id @default(uuid())
+  name       String
+  prefix     String
+  tokenHash  String    @unique
+  userId     String
+  user       User      @relation(fields: [userId], references: [id], onDelete: Cascade)
+  lastUsedAt DateTime?
+  expiresAt  DateTime?
+  revokedAt  DateTime?
+  createdAt  DateTime  @default(now())
+
+  @@index([userId])
+}
+
+model AuditLog {
+  id           String   @id @default(uuid())
+  actorId      String
+  actorEmail   String
+  action       String
+  resourceType String
+  resourceId   String
+  metadataJson String   @default("{}") @db.Text
+  ipAddress    String   @default("unknown")
   createdAt    DateTime @default(now())
-  updatedAt    DateTime @updatedAt
+
+  @@index([createdAt])
+  @@index([actorId])
+  @@index([resourceType, resourceId])
+}
+
+model KnowledgeDoc {
+  id        String   @id @default(uuid())
+  tenantId  String
+  tenant    Tenant   @relation(fields: [tenantId], references: [id], onDelete: Cascade)
+  title     String
+  category  String   @default("template") // template, sdk, rfc, compliance, terraform
+  tags      String   @default("")
+  content   String   @db.Text
+  createdAt DateTime @default(now())
+  updatedAt DateTime @updatedAt
 
   @@index([tenantId])
 }
 
 model SystemSetting {
-  id                  String   @id @default("global")
-  selectedProvider    String   @default("anthropic") // anthropic, google, openai
-  selectedModel       String   @default("claude-sonnet-4-5-20250929")
-  anthropicApiKeyEnc  String   @default("")
-  googleApiKeyEnc     String   @default("")
-  openaiApiKeyEnc     String   @default("")
-  githubTokenEnc      String   @default("")
-  fallbackProviders   String   @default("[\"google\",\"openai\",\"anthropic\"]")
-  defaultRunBudgetUsd Float    @default(5.0)
-  sandboxEnabled      Boolean  @default(false)
-  sandboxImage        String   @default("")
-  orgPlaybook         String   @default("") @db.Text
-  updatedAt           DateTime @updatedAt
+  id                   String   @id @default("global")
+  selectedProvider     String   @default("anthropic") // anthropic, google, openai
+  selectedModel        String   @default("claude-sonnet-4-5-20250929")
+  anthropicApiKeyEnc   String   @default("")
+  googleApiKeyEnc      String   @default("")
+  openaiApiKeyEnc      String   @default("")
+  githubTokenEnc       String   @default("")
+  githubWebhookSecEnc  String   @default("")
+  vercelDeployTokenEnc String   @default("")
+  vercelTeamId         String   @default("")
+  fallbackProviders    String   @default("[\"google\",\"openai\",\"anthropic\"]")
+  defaultRunBudgetUsd  Float    @default(5.0)
+  sandboxEnabled       Boolean  @default(false)
+  sandboxImage         String   @default("")
+  orgPlaybook          String   @default("") @db.Text
+  requireTwoPersonPr   Boolean  @default(true)
+  updatedAt            DateTime @updatedAt
 }
 
 model PersonaOverride {
@@ -61,8 +113,10 @@ model Project {
   id                    String        @id @default(uuid())
   name                  String
   inputMode             String        @default("prompt") // prompt, enterprise_architecture, import
+  workspaceTopology     String        @default("single_service") // single_service, monorepo
   description           String        @db.Text
   architectureInputJson String?       @db.Text
+  modelOverrideJson     String?       @db.Text
   programmingLanguage   String        @default("typescript") // typescript, go, python, java, csharp, cpp
   deployTarget          String        @default("aws") // aws, gcp, azure, vercel, onprem
   dbPlatform            String        @default("postgresql") // postgresql, mysql, mongodb, redis, none
@@ -70,6 +124,10 @@ model Project {
   autopilot             Boolean       @default(false)
   vcsRepoUrl            String?
   prUrl                 String?
+  previewUrl            String?
+  createdByUserId       String?
+  prApprovedBy          String?
+  prApprovedAt          DateTime?
   budgetUsd             Float?
   tenantId              String
   tenant                Tenant        @relation(fields: [tenantId], references: [id], onDelete: Cascade)
@@ -83,12 +141,29 @@ model Project {
   @@index([createdAt])
 }
 
+model BenchmarkRun {
+  id           String   @id @default(uuid())
+  name         String
+  language     String
+  prompt       String   @db.Text
+  projectAId   String
+  projectBId   String
+  modelALabel  String
+  modelBLabel  String
+  tenantId     String
+  tenant       Tenant   @relation(fields: [tenantId], references: [id], onDelete: Cascade)
+  createdAt    DateTime @default(now())
+
+  @@index([tenantId])
+  @@index([createdAt])
+}
+
 model AgentRun {
   id               String   @id @default(uuid())
   projectId        String   @unique
   project          Project  @relation(fields: [projectId], references: [id], onDelete: Cascade)
   workflowRunId    String?
-  status           String   @default("PLANNING") // PLANNING, AWAITING_APPROVAL, GENERATING, AUDITING, VERIFYING, DOCUMENTING, ACTIVE, BUDGET_EXCEEDED, CANCELLED, FAILED
+  status           String   @default("PLANNING") // PLANNING, AWAITING_APPROVAL, GENERATING, REVIEWING, AUDITING, VERIFYING, DOCUMENTING, ACTIVE, BUDGET_EXCEEDED, CANCELLED, FAILED
   logsJson         String   @default("[]") @db.Text
   costJson         String   @default("{\"promptTokens\":0,\"completionTokens\":0,\"costUSD\":0}") @db.Text
   contractJson     String?  @db.Text

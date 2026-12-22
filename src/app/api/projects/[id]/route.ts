@@ -1,13 +1,14 @@
 import { NextResponse } from "next/server";
 import { prisma } from "@/lib/db";
-import { requireAuth } from "@/lib/auth";
+import { requireAuthOrApiToken } from "@/lib/auth";
 import { isValidProjectId } from "@/lib/codegen/path-safety";
+import { recordAuditLog } from "@/lib/audit";
 
 export async function GET(
   request: Request,
   context: { params: Promise<{ id: string }> }
 ) {
-  const auth = requireAuth(request);
+  const auth = await requireAuthOrApiToken(request);
   if ("errorResponse" in auth) return auth.errorResponse;
 
   const { id } = await context.params;
@@ -43,14 +44,20 @@ export async function GET(
     projectId: project.id,
     projectName: project.name,
     inputMode: project.inputMode,
+    workspaceTopology: project.workspaceTopology,
     description: project.description,
     architectureInput: safeParse(project.architectureInputJson, null),
     language: project.programmingLanguage,
     cloud: project.deployTarget,
     dbPlatform: project.dbPlatform,
     projectScope: project.projectScope,
+    autopilot: project.autopilot,
     vcsRepoUrl: project.vcsRepoUrl,
     prUrl: project.prUrl,
+    previewUrl: project.previewUrl,
+    createdByUserId: project.createdByUserId,
+    prApprovedBy: project.prApprovedBy,
+    prApprovedAt: project.prApprovedAt,
     budgetUsd: project.budgetUsd,
     createdAt: project.createdAt,
     status: project.agentRun?.status || "PLANNING",
@@ -68,7 +75,7 @@ export async function DELETE(
   request: Request,
   context: { params: Promise<{ id: string }> }
 ) {
-  const auth = requireAuth(request, ["admin", "developer", "user"]);
+  const auth = await requireAuthOrApiToken(request, ["admin", "developer", "user"]);
   if ("errorResponse" in auth) return auth.errorResponse;
 
   const { id } = await context.params;
@@ -82,5 +89,13 @@ export async function DELETE(
   }
 
   await prisma.project.delete({ where: { id } });
+  await recordAuditLog({
+    actorId: auth.user.id,
+    actorEmail: auth.user.email,
+    action: "DELETE_PROJECT",
+    resourceType: "project",
+    resourceId: id,
+    request,
+  });
   return NextResponse.json({ success: true });
 }

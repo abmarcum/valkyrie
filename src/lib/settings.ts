@@ -8,11 +8,15 @@ export interface ResolvedSettings {
   googleApiKey: string;
   openaiApiKey: string;
   githubToken: string;
+  githubWebhookSecret: string;
+  vercelDeployToken: string;
+  vercelTeamId: string;
   fallbackProviders: string[];
   defaultRunBudgetUsd: number;
   sandboxEnabled: boolean;
   sandboxImage: string;
   orgPlaybook: string;
+  requireTwoPersonPr: boolean;
   keysEncrypted: boolean;
 }
 
@@ -65,6 +69,8 @@ export async function loadSettings(bypassCache: boolean = false): Promise<Resolv
     row?.googleApiKeyEnc,
     row?.openaiApiKeyEnc,
     row?.githubTokenEnc,
+    row?.githubWebhookSecEnc,
+    row?.vercelDeployTokenEnc,
   ].filter((v): v is string => typeof v === "string" && v.length > 0);
 
   const keysEncrypted =
@@ -78,6 +84,9 @@ export async function loadSettings(bypassCache: boolean = false): Promise<Resolv
     googleApiKey: safeDecrypt(row?.googleApiKeyEnc) || process.env.GEMINI_API_KEY || process.env.GOOGLE_API_KEY || "",
     openaiApiKey: safeDecrypt(row?.openaiApiKeyEnc) || process.env.OPENAI_API_KEY || "",
     githubToken: safeDecrypt(row?.githubTokenEnc) || process.env.GITHUB_TOKEN || "",
+    githubWebhookSecret: safeDecrypt(row?.githubWebhookSecEnc) || process.env.GITHUB_WEBHOOK_SECRET || "",
+    vercelDeployToken: safeDecrypt(row?.vercelDeployTokenEnc) || process.env.VERCEL_DEPLOY_TOKEN || "",
+    vercelTeamId: row?.vercelTeamId || process.env.VERCEL_TEAM_ID || "",
     fallbackProviders,
     defaultRunBudgetUsd:
       typeof row?.defaultRunBudgetUsd === "number" && row.defaultRunBudgetUsd >= 0
@@ -89,6 +98,8 @@ export async function loadSettings(bypassCache: boolean = false): Promise<Resolv
         : process.env.VERCEL_SANDBOX_ENABLED === "true",
     sandboxImage: row?.sandboxImage || process.env.VERCEL_SANDBOX_IMAGE || "",
     orgPlaybook: row?.orgPlaybook || "",
+    requireTwoPersonPr:
+      typeof row?.requireTwoPersonPr === "boolean" ? row.requireTwoPersonPr : true,
     keysEncrypted,
   };
 
@@ -103,11 +114,15 @@ export async function saveSettingsUpdate(input: {
   googleApiKey?: string;
   openaiApiKey?: string;
   githubToken?: string;
+  githubWebhookSecret?: string;
+  vercelDeployToken?: string;
+  vercelTeamId?: string;
   fallbackProviders?: string[];
   defaultRunBudgetUsd?: number;
   sandboxEnabled?: boolean;
   sandboxImage?: string;
   orgPlaybook?: string;
+  requireTwoPersonPr?: boolean;
 }): Promise<ResolvedSettings> {
   const current = await loadSettings(true);
   const row = await prisma.systemSetting.findUnique({ where: { id: "global" } }).catch(() => null);
@@ -144,11 +159,18 @@ export async function saveSettingsUpdate(input: {
       googleApiKeyEnc: resolveKeyEnc(input.googleApiKey, current.googleApiKey, row?.googleApiKeyEnc || ""),
       openaiApiKeyEnc: resolveKeyEnc(input.openaiApiKey, current.openaiApiKey, row?.openaiApiKeyEnc || ""),
       githubTokenEnc: resolveKeyEnc(input.githubToken, current.githubToken, row?.githubTokenEnc || ""),
+      githubWebhookSecEnc: resolveKeyEnc(input.githubWebhookSecret, current.githubWebhookSecret, row?.githubWebhookSecEnc || ""),
+      vercelDeployTokenEnc: resolveKeyEnc(input.vercelDeployToken, current.vercelDeployToken, row?.vercelDeployTokenEnc || ""),
+      vercelTeamId: typeof input.vercelTeamId === "string" ? input.vercelTeamId.trim().slice(0, 120) : current.vercelTeamId,
       fallbackProviders: JSON.stringify(nextFallbacks),
       defaultRunBudgetUsd: nextBudget,
       sandboxEnabled: typeof input.sandboxEnabled === "boolean" ? input.sandboxEnabled : current.sandboxEnabled,
       sandboxImage: cleanSandboxImage,
       orgPlaybook: typeof input.orgPlaybook === "string" ? input.orgPlaybook.slice(0, 20_000) : current.orgPlaybook,
+      requireTwoPersonPr:
+        typeof input.requireTwoPersonPr === "boolean"
+          ? input.requireTwoPersonPr
+          : current.requireTwoPersonPr,
     },
     create: {
       id: "global",
@@ -158,11 +180,16 @@ export async function saveSettingsUpdate(input: {
       googleApiKeyEnc: resolveKeyEnc(input.googleApiKey, current.googleApiKey, ""),
       openaiApiKeyEnc: resolveKeyEnc(input.openaiApiKey, current.openaiApiKey, ""),
       githubTokenEnc: resolveKeyEnc(input.githubToken, current.githubToken, ""),
+      githubWebhookSecEnc: resolveKeyEnc(input.githubWebhookSecret, current.githubWebhookSecret, ""),
+      vercelDeployTokenEnc: resolveKeyEnc(input.vercelDeployToken, current.vercelDeployToken, ""),
+      vercelTeamId: typeof input.vercelTeamId === "string" ? input.vercelTeamId.trim().slice(0, 120) : "",
       fallbackProviders: JSON.stringify(nextFallbacks),
       defaultRunBudgetUsd: nextBudget,
       sandboxEnabled: typeof input.sandboxEnabled === "boolean" ? input.sandboxEnabled : current.sandboxEnabled,
       sandboxImage: cleanSandboxImage,
       orgPlaybook: typeof input.orgPlaybook === "string" ? input.orgPlaybook.slice(0, 20_000) : "",
+      requireTwoPersonPr:
+        typeof input.requireTwoPersonPr === "boolean" ? input.requireTwoPersonPr : true,
     },
   });
 
@@ -178,15 +205,21 @@ export function serializePublicSettings(settings: ResolvedSettings) {
     googleApiKey: maskApiKey(settings.googleApiKey),
     openaiApiKey: maskApiKey(settings.openaiApiKey),
     githubToken: maskApiKey(settings.githubToken),
+    githubWebhookSecret: maskApiKey(settings.githubWebhookSecret),
+    vercelDeployToken: maskApiKey(settings.vercelDeployToken),
+    vercelTeamId: settings.vercelTeamId,
     hasAnthropicApiKey: Boolean(settings.anthropicApiKey),
     hasGoogleApiKey: Boolean(settings.googleApiKey),
     hasOpenaiApiKey: Boolean(settings.openaiApiKey),
     hasGithubToken: Boolean(settings.githubToken),
+    hasGithubWebhookSecret: Boolean(settings.githubWebhookSecret),
+    hasVercelDeployToken: Boolean(settings.vercelDeployToken),
     fallbackProviders: settings.fallbackProviders,
     defaultRunBudgetUsd: settings.defaultRunBudgetUsd,
     sandboxEnabled: settings.sandboxEnabled,
     sandboxImage: settings.sandboxImage,
     orgPlaybook: settings.orgPlaybook,
+    requireTwoPersonPr: settings.requireTwoPersonPr,
     keysEncrypted: settings.keysEncrypted,
   };
 }

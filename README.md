@@ -18,15 +18,17 @@
   - Single unified **Next.js 16 App Router** application with **Fluid Compute** and **Vercel Workflow SDK** (`"use workflow"` / `"use step"`).
   - Zero local disk state & zero in-memory cross-request maps — all generated files, unified diffs, checkpoints, encrypted API keys, tenants, and users live in **PostgreSQL** via Prisma.
   - Zero-cost durable human-in-the-loop approval gates via `createHook` / `resumeHook`.
-- **Contract-First DAG Synthesis**:
-  - Plans PRDs, system architecture, DB schemas, UI/UX specs, STRIDE threat models, and `docs/contract.json`.
-  - Synthesizes code in cycle-safe topological waves with upstream public-signature context, prompt caching, tiered model routing, and automatic cross-provider failover (**Anthropic Claude**, **Google Gemini**, **OpenAI GPT**).
-- **Automated Verification & Delivery**:
-  - Always-on deterministic **OWASP static security scanner** with surgical self-healing agent loop.
-  - Optional **Vercel Sandbox** (`@vercel/sandbox`) Firecracker microVM build & test verification.
-  - Complete SRE IaC (`Dockerfile`, `docker-compose.yml`, Kubernetes, Terraform, GitHub Actions CI), pure-Node `.zip` export, and pure-HTTPS **GitHub Pull Request** delivery via GitHub Git Data API.
-- **Enterprise Governance**:
-  - AES-256-GCM encrypted provider key vault, `scrypt` password hashing + `HttpOnly` session cookies, multi-tenant RBAC (`admin`, `developer`, `user`, `viewer`), per-run & monthly tenant USD spend caps, plus optional Quick-Start onboarding mode.
+- **25 Specialized Enterprise Personas & Org RAG**:
+  - Planning: Enterprise Architect (ADRs), Product Manager (`FR-*`/`SEC-*` PRDs), Software Architect, API Contract Designer (`docs/openapi.yaml`), Data Architect, UI/UX Designer, Security Engineer, Event & Integration Architect (`docs/asyncapi.yaml`), AI/LLM Systems Engineer (`evals/cases.json`).
+  - Role-Specialized Synthesis: Staff Backend Developer, Database Engineer, Frontend Engineer, QA Engineer, Data Migration Specialist (up/down SQL).
+  - Review, Red-Team & Governance: Principal Code Reviewer, Security Architect, Red-Team Pentester, Compliance Auditor, Supply-Chain & SBOM Auditor (Dependabot), Accessibility & i18n Specialist.
+  - Delivery & Operations: Site Reliability Engineer (Docker/K8s/Terraform/CI), Observability & FinOps Architect, Performance & Load Engineer (k6), Incident Runbook Author, Technical Writer.
+  - Customizable per-persona overrides, Organization Engineering Playbook, and an **Enterprise Knowledge Base** (Golden Templates / internal SDKs / RFCs auto-retrieved via BM25 RAG).
+- **Visual Studio, Benchmarking & Enterprise Delivery**:
+  - **One-Shot Prompt**, **Enterprise Architecture Canvas**, **Multi-Service Monorepo Mode**, **Autopilot vs. Durable Approval Gate**, and **Resume from Checkpoint**.
+  - Interactive **Mermaid Architecture Diagrams**, **OpenAPI 3.1 Endpoint Explorer**, **Visual DAG Contract Editor**, and **Model A/B Benchmarking Arena** (`/benchmarks`).
+  - Deterministic **OWASP & Quality Gates** (stubs, imports, manifest deps, env vars, PRD traceability), optional **Vercel Sandbox** (`@vercel/sandbox`) microVM QA, **One-Click Vercel Live Preview Deployments**, pure-HTTPS **GitHub PR Delivery** (with Two-Person Peer Approval Gate for HIPAA/PCI-DSS/FedRAMP + `/api/webhooks/github` CI/PR auto-fix), and `.zip` export.
+  - **Enterprise Governance**: AES-256-GCM encrypted vault, Enterprise **OIDC SSO** (PKCE), `scrypt` password auth, revocable `vk_live_...` CLI/CI API tokens, multi-tenant RBAC, USD spend budgets, and an **Immutable Enterprise Audit Log**.
 
 ---
 

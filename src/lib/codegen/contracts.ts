@@ -228,16 +228,24 @@ export function buildContractPrompt(params: {
   language: string;
   projectName: string;
   scopeInstruction: string;
+  workspaceTopology?: string;
   prd: string;
   architecture: string;
   openapi?: string;
+  asyncapi?: string;
   database: string;
   ui: string;
   security: string;
 }): string {
+  const topologyGuidance =
+    params.workspaceTopology === "monorepo"
+      ? "MONOREPO / MULTI-SERVICE TOPOLOGY: Organize the workspace as a clean multi-service monorepo with `packages/contracts/` for shared types/schemas, `services/<domain-service>/` for each bounded context, a root workspace manifest, and cross-service integration tests."
+      : "SINGLE-SERVICE TOPOLOGY: Organize as a clean modular single-service repository.";
+
   return `You are a Principal Software Architect creating a machine-readable Architecture Contract & Dependency DAG for the '${params.projectName}' (${params.language}) enterprise project.
 
 ${params.scopeInstruction}
+${topologyGuidance}
 
 PRD:
 ${params.prd.slice(0, 8000)}
@@ -245,7 +253,7 @@ ${params.prd.slice(0, 8000)}
 System Architecture:
 ${params.architecture.slice(0, 8000)}
 
-${params.openapi ? `OpenAPI 3.1 Contract:\n${params.openapi.slice(0, 5000)}\n` : ""}
+${params.openapi ? `OpenAPI 3.1 Contract:\n${params.openapi.slice(0, 4500)}\n` : ""}${params.asyncapi ? `AsyncAPI 3.0 Event Contract:\n${params.asyncapi.slice(0, 3000)}\n` : ""}
 Database Schema:
 ${params.database.slice(0, 5000)}
 
