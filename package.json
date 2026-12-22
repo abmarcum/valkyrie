@@ -1,23 +1,42 @@
 {
   "name": "valkyrie",
+  "version": "2.0.0",
   "private": true,
-  "version": "1.0.0",
-  "description": "Multi-Agent SaaS Creator Platform",
-  "packageManager": "npm@10.8.2",
-  "type": "commonjs",
-  "workspaces": [
-    "apps/*",
-    "packages/*"
-  ],
   "scripts": {
-    "dev": "turbo run dev",
-    "build": "turbo run build",
-    "lint": "turbo run lint",
-    "test": "turbo run test"
+    "dev": "next dev",
+    "build": "prisma generate && next build",
+    "start": "next start",
+    "lint": "eslint",
+    "typecheck": "tsc --noEmit",
+    "test": "vitest run",
+    "db:generate": "prisma generate",
+    "db:push": "prisma db push",
+    "db:studio": "prisma studio"
+  },
+  "dependencies": {
+    "@prisma/client": "^6.16.0",
+    "@vercel/sandbox": "latest",
+    "jsonwebtoken": "^9.0.2",
+    "mermaid": "^13.0.0",
+    "next": "16.2.10",
+    "pdf-parse": "^1.1.1",
+    "react": "19.2.4",
+    "react-dom": "19.2.4",
+    "workflow": "latest",
+    "zod": "^3.24.2"
   },
   "devDependencies": {
-    "turbo": "^2.0.4",
-    "typescript": "^5.4.5",
-    "vitest": "^1.6.1"
+    "@tailwindcss/postcss": "^4",
+    "@types/jsonwebtoken": "^9.0.9",
+    "@types/node": "^22",
+    "@types/pdf-parse": "^1.1.4",
+    "@types/react": "^19",
+    "@types/react-dom": "^19",
+    "eslint": "^9",
+    "eslint-config-next": "16.2.10",
+    "prisma": "^6.16.0",
+    "tailwindcss": "^4",
+    "typescript": "^5",
+    "vitest": "^3.0.9"
   }
 }

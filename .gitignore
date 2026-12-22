@@ -1,13 +1,23 @@
-node_modules
+# Dependencies
+node_modules/
+
+# Next.js / Vercel / Workflow build artifacts
+.next/
+.vercel/
+.workflow/
+src/app/.well-known/workflow/
+out/
+build/
+dist/
+
+# Environment
 .env
 .env.local
 .env.*.local
-dist
-build
-.next
-*.db
-*.db-journal
-generated/
-sandbox/
-settings.json
-**/.turbo/
+
+# Logs & misc
+*.log
+.DS_Store
+*.tsbuildinfo
+next-env.d.ts
+/.swc
