@@ -73,6 +73,9 @@ async function getRuntimeContext(modelOverrideJson?: string | null): Promise<{
     config: {
       provider,
       model,
+      reasoningModel: settings.reasoningModel,
+      fastModel: settings.fastModel,
+      disableTierRouting: Boolean(modelOverrideJson),
       anthropicApiKey: settings.anthropicApiKey,
       googleApiKey: settings.googleApiKey,
       openaiApiKey: settings.openaiApiKey,
@@ -193,9 +196,10 @@ export async function runPlanningStageStep(projectId: string): Promise<{
       userPrompt: `${fullBrief}\n\nGenerate docs/adr/0001-enterprise-architecture.md with numbered architectural invariants (INV-001..).`,
       temperature: eaPersona.temperature,
       tier: eaPersona.tier,
+      modelOverride: eaPersona.modelOverride,
     });
     adrText = adrRes.text.trim();
-    await recordTokenUsage(projectId, adrRes.providerUsed, adrRes.inputTokens, adrRes.outputTokens);
+    await recordTokenUsage(projectId, adrRes.providerUsed, adrRes.inputTokens, adrRes.outputTokens, adrRes.modelUsed, adrRes.cacheReadTokens);
     await upsertProjectFile({
       projectId,
       filePath: "docs/adr/0001-enterprise-architecture.md",
@@ -226,8 +230,9 @@ export async function runPlanningStageStep(projectId: string): Promise<{
     userPrompt: `${fullBrief}${adrText ? `\n\n## Enterprise ADR Invariants\n${adrText.slice(0, 6000)}` : ""}\n\nGenerate docs/prd.md.`,
     temperature: pmPersona.temperature,
     tier: pmPersona.tier,
+    modelOverride: pmPersona.modelOverride,
   });
-  await recordTokenUsage(projectId, prdRes.providerUsed, prdRes.inputTokens, prdRes.outputTokens);
+  await recordTokenUsage(projectId, prdRes.providerUsed, prdRes.inputTokens, prdRes.outputTokens, prdRes.modelUsed, prdRes.cacheReadTokens);
   await upsertProjectFile({
     projectId,
     filePath: "docs/prd.md",
@@ -309,6 +314,7 @@ export async function runPlanningStageStep(projectId: string): Promise<{
       userPrompt: `Produce docs/architecture.md for this ${project.programmingLanguage} (${project.workspaceTopology}) enterprise application targeting ${project.deployTarget} and ${project.dbPlatform}.`,
       temperature: archPersona.temperature,
       tier: archPersona.tier,
+      modelOverride: archPersona.modelOverride,
     }),
     apiPersona.enabled
       ? callLlmText({
@@ -318,6 +324,7 @@ export async function runPlanningStageStep(projectId: string): Promise<{
           userPrompt: `Produce canonical OpenAPI 3.1 YAML (docs/openapi.yaml) for '${project.name}'.`,
           temperature: apiPersona.temperature,
           tier: apiPersona.tier,
+          modelOverride: apiPersona.modelOverride,
         })
       : Promise.resolve(null),
     callLlmText({
@@ -327,6 +334,7 @@ export async function runPlanningStageStep(projectId: string): Promise<{
       userPrompt: `Produce docs/database.md for database platform '${project.dbPlatform}'.`,
       temperature: dataPersona.temperature,
       tier: dataPersona.tier,
+      modelOverride: dataPersona.modelOverride,
     }),
     callLlmText({
       config,
@@ -335,6 +343,7 @@ export async function runPlanningStageStep(projectId: string): Promise<{
       userPrompt: "Assess UI requirements and produce docs/ui_ux.md (or '[NO_UI_REQUIRED]').",
       temperature: uiPersona.temperature,
       tier: uiPersona.tier,
+      modelOverride: uiPersona.modelOverride,
     }),
     callLlmText({
       config,
@@ -343,6 +352,7 @@ export async function runPlanningStageStep(projectId: string): Promise<{
       userPrompt: "Produce docs/security_threat_model.md with STRIDE threats, RBAC/Auth controls, and OWASP guardrails.",
       temperature: secPersona.temperature,
       tier: secPersona.tier,
+      modelOverride: secPersona.modelOverride,
     }),
     needsEvents
       ? callLlmText({
@@ -352,6 +362,7 @@ export async function runPlanningStageStep(projectId: string): Promise<{
           userPrompt: `Produce canonical AsyncAPI 3.0 YAML (docs/asyncapi.yaml) for '${project.name}'.`,
           temperature: eventPersona.temperature,
           tier: eventPersona.tier,
+          modelOverride: eventPersona.modelOverride,
         })
       : Promise.resolve(null),
     needsAi
@@ -362,6 +373,7 @@ export async function runPlanningStageStep(projectId: string): Promise<{
           userPrompt: `Produce the AI/LLM architecture and golden eval suite separated by '## <path>' headers:\n## docs/ai_architecture.md\n## evals/cases.json`,
           temperature: aiPersona.temperature,
           tier: aiPersona.tier,
+          modelOverride: aiPersona.modelOverride,
         })
       : Promise.resolve(null),
   ]);
@@ -370,8 +382,10 @@ export async function runPlanningStageStep(projectId: string): Promise<{
     .filter((r): r is NonNullable<typeof r> => Boolean(r))
     .map((r) => ({
       provider: r.providerUsed,
+      model: r.modelUsed,
       promptTokens: r.inputTokens,
       completionTokens: r.outputTokens,
+      cacheReadTokens: r.cacheReadTokens,
     }));
   await recordBatchTokenUsage(projectId, tokenBatch);
 
@@ -443,8 +457,9 @@ export async function runPlanningStageStep(projectId: string): Promise<{
     userPrompt: contractPrompt,
     temperature: 0.08,
     tier: "reasoning",
+    modelOverride: archPersona.modelOverride,
   });
-  await recordTokenUsage(projectId, contractRes.providerUsed, contractRes.inputTokens, contractRes.outputTokens);
+  await recordTokenUsage(projectId, contractRes.providerUsed, contractRes.inputTokens, contractRes.outputTokens, contractRes.modelUsed, contractRes.cacheReadTokens);
 
   const contract = parseArchitectureContract(
     contractRes.text,
@@ -667,6 +682,7 @@ export async function synthesizeWaveStep(params: {
           userPrompt: prompt,
           temperature: personaCfg.temperature,
           tier: personaCfg.tier,
+          modelOverride: personaCfg.modelOverride,
         });
 
         const cleanContent = stripCodeFences(res.text);
@@ -681,8 +697,10 @@ export async function synthesizeWaveStep(params: {
         return {
           path: spec.path,
           provider: res.providerUsed,
+          model: res.modelUsed,
           promptTokens: res.inputTokens,
           completionTokens: res.outputTokens,
+          cacheReadTokens: res.cacheReadTokens,
         };
       })
     );
@@ -691,8 +709,10 @@ export async function synthesizeWaveStep(params: {
       projectId,
       results.map((r) => ({
         provider: r.provider,
+        model: r.model,
         promptTokens: r.promptTokens,
         completionTokens: r.completionTokens,
+        cacheReadTokens: r.cacheReadTokens,
       }))
     );
 
@@ -795,6 +815,8 @@ export async function runCodeReviewAndComplianceStep(projectId: string): Promise
         systemPrompt: reviewerCfg.systemPrompt,
         initialPrompt: `Resolve all static quality findings below using read_file, edit_file (or write_file for .env.example), and verify with run_quality_gates:\n\n${findingLines || "(No static findings; address missing PRD traceability)"}${missingNote}`,
         providerConfig: config,
+        tier: reviewerCfg.tier,
+        modelOverride: reviewerCfg.modelOverride,
         temperature: reviewerCfg.temperature,
         maxTurns: 6,
       });
@@ -840,8 +862,9 @@ export async function runCodeReviewAndComplianceStep(projectId: string): Promise
       userPrompt: `Audit '${project.name}' (${project.programmingLanguage}) for compliance frameworks: ${frameworks.join(", ")}.\n\nSecurity Threat Model:\n${(files.find((f) => f.path === "docs/security_threat_model.md")?.content || "").slice(0, 3500)}\n\nGenerated Code Signatures:\n${codeSignatures.slice(0, 12_000)}\n\nProduce docs/compliance_evidence.md.`,
       temperature: compCfg.temperature,
       tier: compCfg.tier,
+      modelOverride: compCfg.modelOverride,
     });
-    await recordTokenUsage(projectId, compRes.providerUsed, compRes.inputTokens, compRes.outputTokens);
+    await recordTokenUsage(projectId, compRes.providerUsed, compRes.inputTokens, compRes.outputTokens, compRes.modelUsed, compRes.cacheReadTokens);
     await upsertProjectFile({
       projectId,
       filePath: "docs/compliance_evidence.md",
@@ -900,6 +923,7 @@ export async function runCodeReviewAndComplianceStep(projectId: string): Promise
             userPrompt: `Audit dependency manifests for '${project.name}' (${project.programmingLanguage}) and output:\n## .github/dependabot.yml\n## docs/sbom_policy.md\n\nManifests:\n${manifests.slice(0, 6000)}`,
             temperature: supplyCfg.temperature,
             tier: supplyCfg.tier,
+            modelOverride: supplyCfg.modelOverride,
           })
         : Promise.resolve(null),
       redTeamCfg.enabled
@@ -909,6 +933,7 @@ export async function runCodeReviewAndComplianceStep(projectId: string): Promise
             userPrompt: `Write adversarial security regression tests in '${redTeamExt}' for '${project.name}' (${project.programmingLanguage}) testing IDOR, forged JWT, RBAC bypass, and SQLi/XSS rejection.\n\nHandlers & Services:\n${handlersContext.slice(0, 8000)}`,
             temperature: redTeamCfg.temperature,
             tier: redTeamCfg.tier,
+            modelOverride: redTeamCfg.modelOverride,
           })
         : Promise.resolve(null),
       a11yCfg.enabled && hasUi
@@ -918,6 +943,7 @@ export async function runCodeReviewAndComplianceStep(projectId: string): Promise
             userPrompt: `Review UI spec and produce:\n## locales/en.json\n## docs/accessibility_i18n.md\n\nUI Spec:\n${uiDoc.slice(0, 4000)}`,
             temperature: a11yCfg.temperature,
             tier: a11yCfg.tier,
+            modelOverride: a11yCfg.modelOverride,
           })
         : Promise.resolve(null),
     ]);
@@ -928,8 +954,10 @@ export async function runCodeReviewAndComplianceStep(projectId: string): Promise
         .filter((r): r is NonNullable<typeof r> => Boolean(r))
         .map((r) => ({
           provider: r.providerUsed,
+          model: r.modelUsed,
           promptTokens: r.inputTokens,
           completionTokens: r.outputTokens,
+          cacheReadTokens: r.cacheReadTokens,
         }))
     );
 
@@ -1011,7 +1039,7 @@ export async function runSecurityAuditStep(projectId: string): Promise<{
       "warning"
     );
 
-    const { config, orgPlaybook, overrides } = await getRuntimeContext();
+    const { config, orgPlaybook, overrides } = await getRuntimeContext(project?.modelOverrideJson);
     const secArch = buildPersonaSystemPrompt("security_architect", {
       language,
       override: overrides.get("security_architect"),
@@ -1025,6 +1053,8 @@ export async function runSecurityAuditStep(projectId: string): Promise<{
       systemPrompt: secArch.systemPrompt,
       initialPrompt: `Remediate all of the following OWASP static security findings using read_file and edit_file, then call run_security_scan to confirm zero findings remain:\n\n${summary}`,
       providerConfig: config,
+      tier: secArch.tier,
+      modelOverride: secArch.modelOverride,
       temperature: secArch.temperature,
       maxTurns: 6,
     });
@@ -1061,7 +1091,7 @@ export async function runVerificationStep(projectId: string): Promise<{
   const project = await prisma.project.findUnique({ where: { id: projectId } });
   if (!project) throw new Error(`Project '${projectId}' not found.`);
 
-  const { config, sandboxEnabled, orgPlaybook, overrides } = await getRuntimeContext();
+  const { config, sandboxEnabled, orgPlaybook, overrides } = await getRuntimeContext(project.modelOverrideJson);
 
   await appendRunLog(
     projectId,
@@ -1100,6 +1130,8 @@ export async function runVerificationStep(projectId: string): Promise<{
       systemPrompt: qaPersona.systemPrompt,
       initialPrompt: `The ${project.programmingLanguage} project failed automated verification in Vercel Sandbox.\n\nErrors:\n${sandboxRes.errors.join("\n\n")}\n\nLogs:\n${sandboxRes.logs.join("\n").slice(0, 4000)}\n\nUse list_files, read_file, and edit_file to fix the root cause without deleting legitimate tests.`,
       providerConfig: config,
+      tier: qaPersona.tier,
+      modelOverride: qaPersona.modelOverride,
       temperature: qaPersona.temperature,
       maxTurns: 6,
     });
@@ -1231,6 +1263,7 @@ Output EXACTLY these 6 files separated by '## <path>' headers:
 ## .github/workflows/ci.yml`,
       temperature: srePersona.temperature,
       tier: srePersona.tier,
+      modelOverride: srePersona.modelOverride,
     }),
     obsPersona.enabled
       ? callLlmText({
@@ -1246,6 +1279,7 @@ Output EXACTLY these 2 files separated by '## <path>' headers:
 ## docs/finops.md`,
           temperature: obsPersona.temperature,
           tier: obsPersona.tier,
+          modelOverride: obsPersona.modelOverride,
         })
       : Promise.resolve(null),
     callLlmText({
@@ -1274,6 +1308,7 @@ Output EXACTLY these 3 files separated by '## <path>' headers:
 ## .env.example`,
       temperature: writerPersona.temperature,
       tier: writerPersona.tier,
+      modelOverride: writerPersona.modelOverride,
     }),
     needsPerf
       ? callLlmText({
@@ -1282,6 +1317,7 @@ Output EXACTLY these 3 files separated by '## <path>' headers:
           userPrompt: `Generate k6 load tests and performance tuning notes for '${project.name}' based on OpenAPI:\n${openApi.slice(0, 3500)}\n\nOutput:\n## tests/load/k6-smoke.js\n## docs/performance_plan.md`,
           temperature: perfPersona.temperature,
           tier: perfPersona.tier,
+          modelOverride: perfPersona.modelOverride,
         })
       : Promise.resolve(null),
     needsMigrations
@@ -1291,6 +1327,7 @@ Output EXACTLY these 3 files separated by '## <path>' headers:
           userPrompt: `Generate zero-downtime up/down SQL migrations and rollout guide for '${project.name}' (${project.dbPlatform}) matching docs/database.md:\n${dbDocText.slice(0, 4500)}\n\nOutput:\n## migrations/0001_init.up.sql\n## migrations/0001_init.down.sql\n## docs/migration_plan.md`,
           temperature: migPersona.temperature,
           tier: migPersona.tier,
+          modelOverride: migPersona.modelOverride,
         })
       : Promise.resolve(null),
     runbookPersona.enabled
@@ -1300,6 +1337,7 @@ Output EXACTLY these 3 files separated by '## <path>' headers:
           userPrompt: `Generate an operational incident response runbook (docs/runbooks/incident-response.md) for '${project.name}' (${project.programmingLanguage}, cloud: ${project.deployTarget}, db: ${project.dbPlatform}) covering rollback, DB recovery, secret rotation, and alert triage.`,
           temperature: runbookPersona.temperature,
           tier: runbookPersona.tier,
+          modelOverride: runbookPersona.modelOverride,
         })
       : Promise.resolve(null),
   ]);
@@ -1310,8 +1348,10 @@ Output EXACTLY these 3 files separated by '## <path>' headers:
       .filter((r): r is NonNullable<typeof r> => Boolean(r))
       .map((r) => ({
         provider: r.providerUsed,
+        model: r.modelUsed,
         promptTokens: r.inputTokens,
         completionTokens: r.outputTokens,
+        cacheReadTokens: r.cacheReadTokens,
       }))
   );
 
@@ -1457,7 +1497,7 @@ export async function runIterationStep(params: {
     "GENERATING"
   );
 
-  const { config, sandboxEnabled, githubToken, orgPlaybook, overrides } = await getRuntimeContext();
+  const { config, sandboxEnabled, githubToken, orgPlaybook, overrides } = await getRuntimeContext(project.modelOverrideJson);
   const devPersona = buildPersonaSystemPrompt("developer_agent", {
     language: project.programmingLanguage,
     override: overrides.get("developer_agent"),
@@ -1471,6 +1511,8 @@ export async function runIterationStep(params: {
     systemPrompt: `${devPersona.systemPrompt}\n\nYou are performing a targeted surgical follow-up iteration on an existing enterprise workspace. Inspect relevant files with list_files and read_file first, apply minimal clean edits via edit_file (or write_file for new files), and call run_quality_gates and run_security_scan before finishing.`,
     initialPrompt: `Apply the following user change request to the '${project.name}' (${project.programmingLanguage}) codebase:\n\n${instruction}`,
     providerConfig: config,
+    tier: devPersona.tier,
+    modelOverride: devPersona.modelOverride,
     temperature: 0.15,
     maxTurns: 8,
   });
@@ -1543,7 +1585,7 @@ export async function runSpecRevisionStep(projectId: string, feedback: string): 
 
   await appendRunLog(projectId, "Software Architect", `Revising specifications per feedback: "${feedback.slice(0, 140)}"`, "info");
 
-  const { config, orgPlaybook, overrides } = await getRuntimeContext();
+  const { config, orgPlaybook, overrides } = await getRuntimeContext(project.modelOverrideJson);
   const archPersona = buildPersonaSystemPrompt("software_architect", {
     override: overrides.get("software_architect"),
     orgPlaybook,
@@ -1556,6 +1598,8 @@ export async function runSpecRevisionStep(projectId: string, feedback: string): 
     systemPrompt: `${archPersona.systemPrompt}\n\nRevise only the specification documents under docs/ (prd.md, architecture.md, openapi.yaml, database.md, ui_ux.md, security_threat_model.md, contract.json) to satisfy the user's feedback.`,
     initialPrompt: `Update the project specification documents in docs/ based on this user feedback:\n\n${feedback}`,
     providerConfig: config,
+    tier: archPersona.tier,
+    modelOverride: archPersona.modelOverride,
     temperature: 0.2,
     maxTurns: 6,
   });

@@ -11,6 +11,7 @@ const updatePersonaSchema = z.object({
   customInstructions: z.string().max(8000).default(""),
   temperature: z.number().min(0).max(1).nullable().optional(),
   modelTier: z.enum(["reasoning", "coding", "fast"]).nullable().optional(),
+  modelOverride: z.string().trim().max(120).optional().default(""),
   enabled: z.boolean().default(true),
 });
 
@@ -34,6 +35,7 @@ export async function GET(request: Request) {
         customInstructions: ov?.customInstructions || "",
         temperature: ov?.temperature ?? null,
         modelTier: ov?.modelTier ?? null,
+        modelOverride: ov?.modelOverride || "",
         enabled: ov ? ov.enabled : true,
       };
     })
@@ -57,6 +59,7 @@ export async function PUT(request: Request) {
       customInstructions: data.customInstructions.trim(),
       temperature: data.temperature ?? null,
       modelTier: data.modelTier ?? null,
+      modelOverride: data.modelOverride.trim(),
       enabled: data.enabled,
     },
     create: {
@@ -64,6 +67,7 @@ export async function PUT(request: Request) {
       customInstructions: data.customInstructions.trim(),
       temperature: data.temperature ?? null,
       modelTier: data.modelTier ?? null,
+      modelOverride: data.modelOverride.trim(),
       enabled: data.enabled,
     },
   });

@@ -263,9 +263,17 @@ export async function appendRunLog(
 
 export async function recordBatchTokenUsage(
   projectId: string,
-  usages: Array<{ provider: string; promptTokens: number; completionTokens: number }>
+  usages: Array<{
+    provider: string;
+    model?: string;
+    promptTokens: number;
+    completionTokens: number;
+    cacheReadTokens?: number;
+  }>
 ): Promise<RunCostInfo> {
-  const validUsages = usages.filter((u) => u.promptTokens > 0 || u.completionTokens > 0);
+  const validUsages = usages.filter(
+    (u) => u.promptTokens > 0 || u.completionTokens > 0 || (u.cacheReadTokens || 0) > 0
+  );
   return prisma.$transaction(async (tx) => {
     const run = await tx.agentRun.findUnique({
       where: { projectId },
@@ -293,7 +301,13 @@ export async function recordBatchTokenUsage(
     for (const u of validUsages) {
       addPrompt += u.promptTokens;
       addCompletion += u.completionTokens;
-      addCost += calculateLlmCost(u.provider, u.promptTokens, u.completionTokens).totalCost;
+      addCost += calculateLlmCost(
+        u.provider,
+        u.promptTokens,
+        u.completionTokens,
+        u.model,
+        u.cacheReadTokens || 0
+      ).totalCost;
     }
 
     const next: RunCostInfo = {
@@ -315,9 +329,13 @@ export async function recordTokenUsage(
   projectId: string,
   provider: string,
   promptTokens: number,
-  completionTokens: number
+  completionTokens: number,
+  model?: string,
+  cacheReadTokens?: number
 ): Promise<RunCostInfo> {
-  return recordBatchTokenUsage(projectId, [{ provider, promptTokens, completionTokens }]);
+  return recordBatchTokenUsage(projectId, [
+    { provider, model, promptTokens, completionTokens, cacheReadTokens },
+  ]);
 }
 
 export async function checkProjectBudget(projectId: string): Promise<BudgetCheckResult> {

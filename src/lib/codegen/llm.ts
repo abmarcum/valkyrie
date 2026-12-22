@@ -5,6 +5,12 @@ export type ModelTier = "reasoning" | "coding" | "fast";
 export interface ProviderConfig {
   provider: "anthropic" | "google" | "openai";
   model: string;
+  /** Optional admin override for the reasoning tier (blank = provider default: Opus / Carbon / Astra). */
+  reasoningModel?: string;
+  /** Optional admin override for the fast tier (blank = provider default: Haiku / Flash / Luna). */
+  fastModel?: string;
+  /** When true (e.g. A/B Benchmark runs), pins all tiers to `model` without tier switching. */
+  disableTierRouting?: boolean;
   anthropicApiKey?: string;
   googleApiKey?: string;
   openaiApiKey?: string;
@@ -57,6 +63,12 @@ export const DEFAULT_MODELS: Record<"anthropic" | "google" | "openai", string> =
   anthropic: "claude-sonnet-5-6",
   google: "gemini-4-neon",
   openai: "gpt-6.2-sol",
+};
+
+export const REASONING_TIER_MODELS: Record<"anthropic" | "google" | "openai", string> = {
+  anthropic: "claude-opus-5-6",
+  google: "gemini-4-carbon",
+  openai: "gpt-6.3-astra",
 };
 
 export const FAST_TIER_MODELS: Record<"anthropic" | "google" | "openai", string> = {
@@ -121,25 +133,50 @@ const RETRYABLE_HTTP_STATUSES = new Set([429, 500, 502, 503, 529]);
 export function selectModelForTier(
   provider: string,
   primaryModel: string,
-  tier: ModelTier = "coding"
-): string {
-  const normalized = normalizeModelId(provider, primaryModel);
-  if (tier !== "fast" || process.env.ENABLE_MODEL_ROUTING === "false") {
-    return normalized;
+  tier: ModelTier = "coding",
+  options?: {
+    reasoningModel?: string;
+    fastModel?: string;
+    modelOverride?: string;
+    disableTierRouting?: boolean;
   }
-  const p = provider.toLowerCase();
-  if (p === "anthropic") return FAST_TIER_MODELS.anthropic;
-  if (p === "openai") return FAST_TIER_MODELS.openai;
-  if (p === "google") return FAST_TIER_MODELS.google;
-  return normalized;
+): string {
+  const p = provider.toLowerCase().trim() as "anthropic" | "google" | "openai";
+  const normalizedPrimary = normalizeModelId(p, primaryModel);
+
+  if (options?.disableTierRouting) {
+    return normalizedPrimary;
+  }
+  if (options?.modelOverride && options.modelOverride.trim()) {
+    return normalizeModelId(p, options.modelOverride.trim());
+  }
+  if (process.env.ENABLE_MODEL_ROUTING === "false") {
+    return normalizedPrimary;
+  }
+
+  if (tier === "reasoning") {
+    const target = options?.reasoningModel?.trim() || REASONING_TIER_MODELS[p] || normalizedPrimary;
+    return normalizeModelId(p, target);
+  }
+  if (tier === "fast") {
+    const target = options?.fastModel?.trim() || FAST_TIER_MODELS[p] || normalizedPrimary;
+    return normalizeModelId(p, target);
+  }
+  return normalizedPrimary;
 }
 
 export function resolveFailoverChain(
   config: ProviderConfig,
-  tier: ModelTier = "coding"
+  tier: ModelTier = "coding",
+  modelOverride?: string
 ): Array<{ provider: "anthropic" | "google" | "openai"; model: string }> {
   const primaryProvider = config.provider;
-  const primaryModel = selectModelForTier(primaryProvider, config.model, tier);
+  const primaryModel = selectModelForTier(primaryProvider, config.model, tier, {
+    reasoningModel: config.reasoningModel,
+    fastModel: config.fastModel,
+    modelOverride,
+    disableTierRouting: config.disableTierRouting,
+  });
   const chain: Array<{ provider: "anthropic" | "google" | "openai"; model: string }> = [
     { provider: primaryProvider, model: primaryModel },
   ];
@@ -198,6 +235,7 @@ export async function callLlmText(params: {
   cacheablePrefix?: string;
   userPrompt: string;
   tier?: ModelTier;
+  modelOverride?: string;
   temperature?: number;
   maxTokens?: number;
 }): Promise<LlmResponse> {
@@ -208,6 +246,7 @@ export async function callLlmText(params: {
     messages: [{ role: "user", text: params.userPrompt }],
     tools: [],
     tier: params.tier,
+    modelOverride: params.modelOverride,
     temperature: params.temperature,
     maxTokens: params.maxTokens,
   });
@@ -220,10 +259,11 @@ export async function callLlmWithTools(params: {
   messages: AgentToolTurnMessage[];
   tools: ToolDefinition[];
   tier?: ModelTier;
+  modelOverride?: string;
   temperature?: number;
   maxTokens?: number;
 }): Promise<LlmResponse> {
-  const chain = resolveFailoverChain(params.config, params.tier || "coding");
+  const chain = resolveFailoverChain(params.config, params.tier || "coding", params.modelOverride);
   let lastError: unknown = null;
 
   for (let i = 0; i < chain.length; i++) {

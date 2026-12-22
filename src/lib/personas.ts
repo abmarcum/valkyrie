@@ -21,6 +21,7 @@ export interface PersonaOverrideRecord {
   customInstructions: string;
   temperature: number | null;
   modelTier: ModelTier | null;
+  modelOverride: string;
   enabled: boolean;
 }
 
@@ -605,6 +606,7 @@ export async function loadPersonaOverridesMap(
         customInstructions: r.customInstructions || "",
         temperature: r.temperature,
         modelTier: (r.modelTier as ModelTier | null) || null,
+        modelOverride: r.modelOverride || "",
         enabled: r.enabled,
       });
     }
@@ -623,7 +625,7 @@ export function buildPersonaSystemPrompt(
     orgPlaybook?: string;
     upgradeReasoning?: boolean;
   }
-): { systemPrompt: string; temperature: number; tier: ModelTier; enabled: boolean } {
+): { systemPrompt: string; temperature: number; tier: ModelTier; modelOverride: string; enabled: boolean } {
   const p = getPersona(idOrName);
   const override = options?.override;
 
@@ -659,6 +661,7 @@ export function buildPersonaSystemPrompt(
     systemPrompt: parts.join("\n"),
     temperature,
     tier,
+    modelOverride: override?.modelOverride?.trim() || "",
     enabled: override ? override.enabled : true,
   };
 }

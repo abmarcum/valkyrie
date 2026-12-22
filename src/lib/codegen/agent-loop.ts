@@ -2,6 +2,7 @@ import {
   callLlmText,
   callLlmWithTools,
   type AgentToolTurnMessage,
+  type ModelTier,
   type ProviderConfig,
   type ToolDefinition,
 } from "./llm";
@@ -248,6 +249,8 @@ export async function runDbAgentLoop(params: {
   cacheablePrefix?: string;
   initialPrompt: string;
   providerConfig: ProviderConfig;
+  tier?: ModelTier;
+  modelOverride?: string;
   temperature?: number;
   maxTurns?: number;
 }): Promise<AgentLoopResult> {
@@ -259,6 +262,8 @@ export async function runDbAgentLoop(params: {
     cacheablePrefix,
     initialPrompt,
     providerConfig,
+    tier = "coding",
+    modelOverride,
     temperature = 0.15,
     maxTurns = 8,
   } = params;
@@ -282,12 +287,21 @@ export async function runDbAgentLoop(params: {
         cacheablePrefix,
         messages,
         tools: DB_WORKSPACE_TOOLS,
+        tier,
+        modelOverride,
         temperature,
         maxTokens: 16384,
       });
 
       if (response.inputTokens > 0 || response.outputTokens > 0) {
-        await recordTokenUsage(projectId, response.providerUsed, response.inputTokens, response.outputTokens);
+        await recordTokenUsage(
+          projectId,
+          response.providerUsed,
+          response.inputTokens,
+          response.outputTokens,
+          response.modelUsed,
+          response.cacheReadTokens
+        );
       }
 
       messages.push({
@@ -376,10 +390,19 @@ export async function runDbAgentLoop(params: {
       config: providerConfig,
       systemPrompt,
       userPrompt: `${initialPrompt}\n\nWORKSPACE SNAPSHOT:\n${contextSnippet}\n\nReturn ONLY valid JSON:\n{\n  "summary": "Brief description",\n  "edits": [{ "path": "file.ext", "oldText": "exact snippet", "newText": "replacement" }]\n}`,
+      tier,
+      modelOverride,
       temperature: 0.15,
     });
 
-    await recordTokenUsage(projectId, patchRes.providerUsed, patchRes.inputTokens, patchRes.outputTokens);
+    await recordTokenUsage(
+      projectId,
+      patchRes.providerUsed,
+      patchRes.inputTokens,
+      patchRes.outputTokens,
+      patchRes.modelUsed,
+      patchRes.cacheReadTokens
+    );
 
     try {
       const parsed = JSON.parse(extractJsonBlock(patchRes.text));
