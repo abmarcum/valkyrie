@@ -38,6 +38,7 @@ export async function POST(
   });
 
   const scorecard = buildVerificationScorecard(files, {
+    language: project.programmingLanguage,
     buildStatus: !sandboxRes.executed ? "pending" : sandboxRes.buildPassed ? "pass" : "fail",
     buildSummary: sandboxRes.buildSummary,
     testStatus: !sandboxRes.executed ? "pending" : sandboxRes.testsPassed ? "pass" : "fail",

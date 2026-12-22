@@ -10,6 +10,31 @@ export interface SecurityFinding {
   message: string;
 }
 
+export interface QualityFinding {
+  category: "stub" | "import" | "manifest" | "env";
+  severity: "high" | "medium";
+  file: string;
+  line?: number;
+  message: string;
+}
+
+export interface QualityGatesData {
+  status: "pass" | "warn" | "fail";
+  stubCount: number;
+  importIssueCount: number;
+  manifestIssueCount: number;
+  undocumentedEnvVars: string[];
+  findings: QualityFinding[];
+  traceability: {
+    totalRequirements: number;
+    coveredInContract: number;
+    coveredInCode: number;
+    coveredInTests: number;
+    coveragePct: number;
+    missingIds: string[];
+  };
+}
+
 export interface VerificationScorecardData {
   overallStatus: "pass" | "warn" | "fail" | "pending";
   security: {
@@ -26,6 +51,7 @@ export interface VerificationScorecardData {
     status: "pass" | "fail" | "pending";
     summary: string;
   };
+  quality?: QualityGatesData;
   updatedAt: string;
 }
 
@@ -60,16 +86,17 @@ export function VerificationScorecard({
   verifying?: boolean;
 }) {
   const [showFindings, setShowFindings] = useState(false);
+  const [showQuality, setShowQuality] = useState(false);
 
   return (
     <div className="bg-white border border-black/[0.06] rounded-3xl p-5 sm:p-6 shadow-[0_2px_16px_rgba(0,0,0,0.04)] space-y-4">
       <div className="flex flex-wrap items-center justify-between gap-2">
         <div>
           <h2 className="text-base font-semibold tracking-[-0.02em] text-[#1D1D1F]">
-            Verification &amp; Release Scorecard
+            Verification &amp; Quality Scorecard
           </h2>
           <p className="text-xs text-[#6E6E73] mt-0.5">
-            Deterministic OWASP static audit and optional Vercel Sandbox build/test checks
+            Deterministic OWASP scan, static quality gates (stubs/imports/manifests/env/PRD traceability), and optional Sandbox QA
           </p>
         </div>
         <div className="flex items-center gap-2">
@@ -93,7 +120,7 @@ export function VerificationScorecard({
         </div>
       </div>
 
-      <div className="grid grid-cols-1 sm:grid-cols-3 gap-3">
+      <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-4 gap-3">
         <div className="rounded-2xl bg-[#FAFAFC] border border-black/[0.06] p-3.5 space-y-1.5">
           <div className="flex items-center justify-between">
             <span className="text-[11px] font-medium text-[#86868B] uppercase tracking-wider">
@@ -120,6 +147,41 @@ export function VerificationScorecard({
             </button>
           )}
         </div>
+
+        {scorecard.quality && (
+          <div className="rounded-2xl bg-[#FAFAFC] border border-black/[0.06] p-3.5 space-y-1.5">
+            <div className="flex items-center justify-between">
+              <span className="text-[11px] font-medium text-[#86868B] uppercase tracking-wider">
+                Quality Gates
+              </span>
+              <span
+                className={`px-2 py-0.5 rounded-full text-[10px] font-semibold uppercase border ${statusBadge(
+                  scorecard.quality.status
+                )}`}
+              >
+                {scorecard.quality.status}
+              </span>
+            </div>
+            <p className="text-xs font-medium text-[#1D1D1F]">
+              {scorecard.quality.stubCount} stubs • {scorecard.quality.importIssueCount + scorecard.quality.manifestIssueCount} import/dep
+            </p>
+            <p className="text-[11px] text-[#6E6E73]">
+              PRD Traceability: <strong>{scorecard.quality.traceability.coveragePct}%</strong>
+              {scorecard.quality.traceability.totalRequirements > 0
+                ? ` (${scorecard.quality.traceability.totalRequirements} reqs)`
+                : ""}
+            </p>
+            {scorecard.quality.findings.length > 0 && (
+              <button
+                type="button"
+                onClick={() => setShowQuality((prev) => !prev)}
+                className="text-[11px] font-medium text-[#0071E3] hover:underline cursor-pointer"
+              >
+                {showQuality ? "Hide issues" : `Inspect ${scorecard.quality.findings.length} issue(s)`}
+              </button>
+            )}
+          </div>
+        )}
 
         <div className="rounded-2xl bg-[#FAFAFC] border border-black/[0.06] p-3.5 space-y-1.5">
           <div className="flex items-center justify-between">
@@ -166,6 +228,9 @@ export function VerificationScorecard({
 
       {showFindings && scorecard.security.findings.length > 0 && (
         <div className="space-y-1.5 pt-2 border-t border-black/[0.06]">
+          <div className="text-[11px] font-semibold uppercase tracking-wider text-[#6E6E73]">
+            OWASP Security Findings
+          </div>
           {scorecard.security.findings.map((finding, idx) => (
             <div
               key={`${finding.file}-${finding.line}-${idx}`}
@@ -187,6 +252,46 @@ export function VerificationScorecard({
                 <span className="text-[#6E6E73] ml-2">{finding.message}</span>
               </div>
               {onOpenFile && (
+                <button
+                  type="button"
+                  onClick={() => onOpenFile(finding.file)}
+                  className="text-[11px] font-medium text-[#0071E3] hover:underline shrink-0 cursor-pointer"
+                >
+                  Open
+                </button>
+              )}
+            </div>
+          ))}
+        </div>
+      )}
+
+      {showQuality && scorecard.quality && scorecard.quality.findings.length > 0 && (
+        <div className="space-y-1.5 pt-2 border-t border-black/[0.06]">
+          <div className="text-[11px] font-semibold uppercase tracking-wider text-[#6E6E73]">
+            Static Quality Gate Findings
+          </div>
+          {scorecard.quality.findings.map((finding, idx) => (
+            <div
+              key={`${finding.file}-${finding.category}-${idx}`}
+              className="flex flex-wrap items-center justify-between gap-2 px-3 py-2 rounded-xl bg-[#FAFAFC] border border-black/[0.06] text-xs"
+            >
+              <div className="min-w-0">
+                <span
+                  className={`inline-block mr-2 px-1.5 py-0.5 rounded text-[10px] font-semibold uppercase ${
+                    finding.severity === "high"
+                      ? "bg-red-50 text-red-600"
+                      : "bg-amber-50 text-amber-800"
+                  }`}
+                >
+                  {finding.category}
+                </span>
+                <span className="font-mono font-medium text-[#1D1D1F]">
+                  {finding.file}
+                  {finding.line ? `:${finding.line}` : ""}
+                </span>
+                <span className="text-[#6E6E73] ml-2">{finding.message}</span>
+              </div>
+              {onOpenFile && finding.file !== ".env.example" && (
                 <button
                   type="button"
                   onClick={() => onOpenFile(finding.file)}

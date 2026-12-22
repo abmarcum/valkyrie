@@ -18,6 +18,7 @@ export interface ContractFileSpec {
   role: FileRole;
   dependsOn: string[];
   exports: string[];
+  satisfies?: string[];
 }
 
 export interface VerificationCommands {
@@ -229,6 +230,7 @@ export function buildContractPrompt(params: {
   scopeInstruction: string;
   prd: string;
   architecture: string;
+  openapi?: string;
   database: string;
   ui: string;
   security: string;
@@ -243,6 +245,7 @@ ${params.prd.slice(0, 8000)}
 System Architecture:
 ${params.architecture.slice(0, 8000)}
 
+${params.openapi ? `OpenAPI 3.1 Contract:\n${params.openapi.slice(0, 5000)}\n` : ""}
 Database Schema:
 ${params.database.slice(0, 5000)}
 
@@ -254,10 +257,10 @@ ${params.security.slice(0, 4000)}
 
 REQUIREMENTS:
 1. Output a SINGLE valid JSON object ONLY (no prose before or after).
-2. Every file MUST specify exact relative 'path', 'description', 'role' ("config" | "types" | "schema" | "service" | "handler" | "ui" | "test" | "infra"), 'dependsOn' (exact relative paths of other files in 'files' that this file imports from), and 'exports' (exact exported types, classes, functions, or handlers).
+2. Every file MUST specify exact relative 'path', 'description', 'role' ("config" | "types" | "schema" | "service" | "handler" | "ui" | "test" | "infra"), 'dependsOn' (exact relative paths of other files in 'files' that this file imports from), 'exports' (exact exported types, classes, functions, or handlers), and 'satisfies' (array of PRD requirement IDs like ["FR-001", "SEC-001"] implemented or tested by this file).
 3. Include foundational config/manifest files first (e.g., package.json, go.mod, requirements.txt, pom.xml, CMakeLists.txt, App.csproj) with "dependsOn": [].
 4. Include at least one substantive unit/integration test file that depends on the modules it tests.
-5. In 'sharedContracts', concisely specify exact module/package name, shared DTO/struct field names, API endpoint paths, HTTP methods, auth header contracts, and DB table/column names so all modules align 100%.
+5. In 'sharedContracts', concisely specify exact module/package name, shared DTO/struct field names, API endpoint paths from OpenAPI, HTTP methods, auth header contracts, environment variables, and DB table/column names so all modules align 100%.
 6. Ensure 'dependsOn' forms a strict Directed Acyclic Graph (no circular dependencies).
 
 Return JSON strictly matching this schema:
@@ -265,14 +268,15 @@ Return JSON strictly matching this schema:
   "moduleName": "example-service",
   "language": "${params.language}",
   "dependencies": ["dep1", "dep2"],
-  "sharedContracts": "Module path, shared types, routes, auth headers, and DB schema contracts...",
+  "sharedContracts": "Module path, shared types, routes, env vars, auth headers, and DB schema contracts...",
   "files": [
     {
       "path": "relative/path/to/file.ext",
       "description": "Single responsibility of this module",
       "role": "config",
       "dependsOn": [],
-      "exports": ["SymbolName"]
+      "exports": ["SymbolName"],
+      "satisfies": ["FR-001"]
     }
   ]
 }`;
@@ -331,6 +335,7 @@ export function parseArchitectureContract(
       let role: FileRole | undefined;
       let dependsOn: string[] = [];
       let exportsList: string[] = [];
+      let satisfiesList: string[] = [];
 
       if (typeof item === "string") {
         filePath = normalizeVirtualPath(item);
@@ -351,6 +356,11 @@ export function parseArchitectureContract(
             .filter((e: unknown): e is string => typeof e === "string")
             .map((e: string) => e.trim());
         }
+        if (Array.isArray(item.satisfies)) {
+          satisfiesList = item.satisfies
+            .filter((s: unknown): s is string => typeof s === "string")
+            .map((s: string) => s.trim());
+        }
       }
 
       if (!filePath || !isValidFilePath(filePath) || seen.has(filePath)) {
@@ -363,6 +373,7 @@ export function parseArchitectureContract(
         role: role || inferFileRole(filePath),
         dependsOn,
         exports: exportsList,
+        ...(satisfiesList.length > 0 ? { satisfies: satisfiesList } : {}),
       });
     }
   } catch {

@@ -3,6 +3,7 @@ import {
   generateSreAndDocsStep,
   markRunStatusStep,
   prepareScaffoldsStep,
+  runCodeReviewAndComplianceStep,
   runPlanningStageStep,
   runSecurityAuditStep,
   runVerificationStep,
@@ -15,34 +16,41 @@ export interface ApprovalHookPayload {
 
 /**
  * Durable Vercel Workflow orchestrating full enterprise application generation:
- * Planning -> Human Approval Gate (zero-cost suspension) -> Topological DAG Waves
- * -> OWASP Audit & Self-Healing -> Optional Vercel Sandbox QA -> SRE IaC & Docs.
+ * Planning (EA ADR + PRD + Arch + OpenAPI 3.1 + DB + UI + Threat Model + DAG Contract)
+ * -> Optional Human Approval Gate (skipped in Autopilot mode; 0 compute cost while suspended)
+ * -> Role-Specialized Topological DAG Waves
+ * -> Principal Code Reviewer + Compliance Auditor
+ * -> OWASP Security Audit & Surgical Remediation
+ * -> Verification Scorecard + Optional Vercel Sandbox Build/Tests
+ * -> Code-Grounded SRE IaC, Observability/FinOps, and Documentation.
  */
 export async function generateEnterpriseAppWorkflow(projectId: string) {
   "use workflow";
 
   try {
-    // 1. Planning & Architecture Contract
+    // 1. Planning, Enterprise ADRs, OpenAPI 3.1 & Contract DAG
     const plan = await runPlanningStageStep(projectId);
     if (!plan.ok) {
       return { status: plan.budgetExceeded ? "BUDGET_EXCEEDED" : "CANCELLED" };
     }
 
-    // 2. Durable Human-in-the-Loop Approval Gate (0 compute cost while suspended)
-    const approvalHook = createHook<ApprovalHookPayload>({
-      token: `approval:${projectId}`,
-    });
-    const decision = await approvalHook;
+    // 2. Durable Human-in-the-Loop Approval Gate (bypassed cleanly in Autopilot mode)
+    if (!plan.autopilot) {
+      const approvalHook = createHook<ApprovalHookPayload>({
+        token: `approval:${projectId}`,
+      });
+      const decision = await approvalHook;
 
-    if (decision.action !== "approve") {
-      await markRunStatusStep(projectId, "CANCELLED", "System", "Generation cancelled during spec review.", "warning");
-      return { status: "CANCELLED" };
+      if (decision.action !== "approve") {
+        await markRunStatusStep(projectId, "CANCELLED", "System", "Generation cancelled during spec review.", "warning");
+        return { status: "CANCELLED" };
+      }
     }
 
     // 3. Deterministic scaffolds & latest contract waves
     const { waves, moduleName, sharedContracts } = await prepareScaffoldsStep(projectId);
 
-    // 4. Topological Wave-by-Wave Code Synthesis
+    // 4. Role-Specialized Topological Wave-by-Wave Code Synthesis
     for (let i = 0; i < waves.length; i++) {
       const waveRes = await synthesizeWaveStep({
         projectId,
@@ -57,13 +65,16 @@ export async function generateEnterpriseAppWorkflow(projectId: string) {
       }
     }
 
-    // 5. OWASP Security Audit & Surgical Remediation
+    // 5. Principal Code Reviewer (Static Quality Gates + Surgical Fixes) & Compliance Auditor
+    await runCodeReviewAndComplianceStep(projectId);
+
+    // 6. OWASP Security Audit & Surgical Remediation
     await runSecurityAuditStep(projectId);
 
-    // 6. Verification Scorecard & Optional Vercel Sandbox Build/Tests
+    // 7. Verification Scorecard & Optional Vercel Sandbox Build/Tests
     await runVerificationStep(projectId);
 
-    // 7. SRE IaC, CI/CD, README & OpenAPI Documentation
+    // 8. Code-Grounded SRE IaC, Observability/FinOps, CI/CD, README & .env.example
     await generateSreAndDocsStep(projectId);
 
     return { status: "ACTIVE" };

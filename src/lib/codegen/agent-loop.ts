@@ -7,6 +7,7 @@ import {
 } from "./llm";
 import { extractJsonBlock } from "./path-safety";
 import { runStaticSecurityScan } from "./security-scan";
+import { runAllQualityGates } from "./quality-gates";
 import {
   appendRunLog,
   appendRunLogs,
@@ -68,12 +69,18 @@ export const DB_WORKSPACE_TOOLS: ToolDefinition[] = [
     description: "Run the deterministic OWASP static security scanner across all workspace code files.",
     inputSchema: { type: "object", properties: {}, required: [] },
   },
+  {
+    name: "run_quality_gates",
+    description:
+      "Run deterministic static quality checks (stub/TODO detector, relative import & manifest validator, env var completeness, and FR-* requirement traceability).",
+    inputSchema: { type: "object", properties: {}, required: [] },
+  },
 ];
 
 const MAX_TOOL_RESULT_CHARS = 12_000;
 const MAX_HISTORY_CHARS = 48_000;
 const MAX_READ_CHARS = 28_000;
-const READ_ONLY_TOOLS = new Set(["list_files", "read_file", "run_security_scan"]);
+const READ_ONLY_TOOLS = new Set(["list_files", "read_file", "run_security_scan", "run_quality_gates"]);
 
 export function boundToolResultContent(content: string, maxChars: number = MAX_TOOL_RESULT_CHARS): string {
   if (!content || content.length <= maxChars) return content;
@@ -117,7 +124,8 @@ async function executeWorkspaceTool(
   projectId: string,
   agentName: string,
   toolName: string,
-  input: Record<string, unknown>
+  input: Record<string, unknown>,
+  language: string = "typescript"
 ): Promise<{ content: string; isError: boolean; modifiedFile?: string }> {
   if (toolName === "list_files") {
     const files = await listProjectFiles(projectId);
@@ -198,6 +206,24 @@ async function executeWorkspaceTool(
     };
   }
 
+  if (toolName === "run_quality_gates") {
+    const files = await loadAllProjectFiles(projectId);
+    const report = runAllQualityGates(files, language);
+    if (report.findings.length === 0) {
+      return {
+        content: `All static quality gates PASSED (0 stubs, 0 import/manifest issues, 0 undocumented env vars, PRD coverage ${report.traceability.coveragePct}%).`,
+        isError: false,
+      };
+    }
+    const lines = report.findings.map(
+      (f) => `[${f.category.toUpperCase()}/${f.severity.toUpperCase()}] ${f.file}${f.line ? `:${f.line}` : ""} - ${f.message}`
+    );
+    return {
+      content: `Static quality gates found ${report.findings.length} issue(s) (PRD coverage ${report.traceability.coveragePct}%):\n${lines.join("\n")}`,
+      isError: report.status === "fail",
+    };
+  }
+
   return { content: `Error: Unknown tool '${toolName}'.`, isError: true };
 }
 
@@ -211,6 +237,7 @@ export interface AgentLoopResult {
 export async function runDbAgentLoop(params: {
   projectId: string;
   agentName: string;
+  language?: string;
   systemPrompt: string;
   cacheablePrefix?: string;
   initialPrompt: string;
@@ -221,6 +248,7 @@ export async function runDbAgentLoop(params: {
   const {
     projectId,
     agentName,
+    language = "typescript",
     systemPrompt,
     cacheablePrefix,
     initialPrompt,
@@ -283,7 +311,7 @@ export async function runDbAgentLoop(params: {
         );
         const parallelResults = await Promise.all(
           response.toolCalls.map(async (tc) => {
-            const execRes = await executeWorkspaceTool(projectId, agentName, tc.name, tc.input);
+            const execRes = await executeWorkspaceTool(projectId, agentName, tc.name, tc.input, language);
             return {
               toolCallId: tc.id,
               name: tc.name,
@@ -298,7 +326,7 @@ export async function runDbAgentLoop(params: {
           if (await isRunCancelled(projectId)) throw new Error("RUN_CANCELLED");
           const hint = String(tc.input?.path || "");
           await appendRunLog(projectId, agentName, `[Tool ${turn}/${maxTurns}] ${tc.name}(${hint})`, "info");
-          const execRes = await executeWorkspaceTool(projectId, agentName, tc.name, tc.input);
+          const execRes = await executeWorkspaceTool(projectId, agentName, tc.name, tc.input, language);
           if (execRes.modifiedFile) modifiedFiles.add(execRes.modifiedFile);
           toolResults.push({
             toolCallId: tc.id,

@@ -14,6 +14,7 @@ const updateSchema = z.object({
   defaultRunBudgetUsd: z.number().min(0).max(10000).optional(),
   sandboxEnabled: z.boolean().optional(),
   sandboxImage: z.string().max(300).optional(),
+  orgPlaybook: z.string().max(20_000).optional(),
 });
 
 export async function GET(request: Request) {

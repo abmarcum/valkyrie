@@ -1,4 +1,5 @@
 import path from "path";
+import { runAllQualityGates, type QualityGatesReport } from "./quality-gates";
 
 export interface SecurityFinding {
   file: string;
@@ -24,6 +25,7 @@ export interface VerificationScorecard {
     status: "pass" | "fail" | "pending";
     summary: string;
   };
+  quality?: QualityGatesReport;
   updatedAt: string;
 }
 
@@ -165,6 +167,7 @@ export function runStaticSecurityScan(
 export function buildVerificationScorecard(
   files: Array<{ path: string; content: string }>,
   override?: {
+    language?: string;
     buildStatus?: "pass" | "fail" | "pending";
     buildSummary?: string;
     testStatus?: "pass" | "fail" | "pending";
@@ -174,6 +177,7 @@ export function buildVerificationScorecard(
   const findings = runStaticSecurityScan(files);
   const highCount = findings.filter((f) => f.severity === "high").length;
   const mediumCount = findings.filter((f) => f.severity === "medium").length;
+  const quality = runAllQualityGates(files, override?.language || "typescript");
 
   const securityStatus: "pass" | "warn" | "fail" =
     highCount > 0 ? "fail" : mediumCount > 0 ? "warn" : "pass";
@@ -182,9 +186,9 @@ export function buildVerificationScorecard(
   const testStatus = override?.testStatus || "pending";
 
   let overallStatus: VerificationScorecard["overallStatus"] = "pending";
-  if (securityStatus === "fail" || buildStatus === "fail" || testStatus === "fail") {
+  if (securityStatus === "fail" || buildStatus === "fail" || testStatus === "fail" || quality.status === "fail") {
     overallStatus = "fail";
-  } else if (securityStatus === "warn") {
+  } else if (securityStatus === "warn" || quality.status === "warn") {
     overallStatus = "warn";
   } else if (buildStatus === "pass" && testStatus === "pass") {
     overallStatus = "pass";
@@ -218,6 +222,7 @@ export function buildVerificationScorecard(
           ? "All automated tests passed in Vercel Sandbox"
           : "Enable Vercel Sandbox or run GitHub Actions CI to execute tests"),
     },
+    quality,
     updatedAt: new Date().toISOString(),
   };
 }

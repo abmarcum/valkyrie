@@ -12,7 +12,15 @@ const schema = z.object({
   createPr: z.boolean().default(false),
 });
 
-const BUSY_STATUSES = ["PLANNING", "AWAITING_APPROVAL", "GENERATING", "AUDITING", "VERIFYING", "DOCUMENTING"];
+const BUSY_STATUSES = [
+  "PLANNING",
+  "AWAITING_APPROVAL",
+  "GENERATING",
+  "REVIEWING",
+  "AUDITING",
+  "VERIFYING",
+  "DOCUMENTING",
+];
 
 export async function POST(
   request: Request,

@@ -12,6 +12,7 @@ export interface ResolvedSettings {
   defaultRunBudgetUsd: number;
   sandboxEnabled: boolean;
   sandboxImage: string;
+  orgPlaybook: string;
   keysEncrypted: boolean;
 }
 
@@ -87,6 +88,7 @@ export async function loadSettings(bypassCache: boolean = false): Promise<Resolv
         ? row.sandboxEnabled
         : process.env.VERCEL_SANDBOX_ENABLED === "true",
     sandboxImage: row?.sandboxImage || process.env.VERCEL_SANDBOX_IMAGE || "",
+    orgPlaybook: row?.orgPlaybook || "",
     keysEncrypted,
   };
 
@@ -105,6 +107,7 @@ export async function saveSettingsUpdate(input: {
   defaultRunBudgetUsd?: number;
   sandboxEnabled?: boolean;
   sandboxImage?: string;
+  orgPlaybook?: string;
 }): Promise<ResolvedSettings> {
   const current = await loadSettings(true);
   const row = await prisma.systemSetting.findUnique({ where: { id: "global" } }).catch(() => null);
@@ -145,6 +148,7 @@ export async function saveSettingsUpdate(input: {
       defaultRunBudgetUsd: nextBudget,
       sandboxEnabled: typeof input.sandboxEnabled === "boolean" ? input.sandboxEnabled : current.sandboxEnabled,
       sandboxImage: cleanSandboxImage,
+      orgPlaybook: typeof input.orgPlaybook === "string" ? input.orgPlaybook.slice(0, 20_000) : current.orgPlaybook,
     },
     create: {
       id: "global",
@@ -158,6 +162,7 @@ export async function saveSettingsUpdate(input: {
       defaultRunBudgetUsd: nextBudget,
       sandboxEnabled: typeof input.sandboxEnabled === "boolean" ? input.sandboxEnabled : current.sandboxEnabled,
       sandboxImage: cleanSandboxImage,
+      orgPlaybook: typeof input.orgPlaybook === "string" ? input.orgPlaybook.slice(0, 20_000) : "",
     },
   });
 
@@ -181,6 +186,7 @@ export function serializePublicSettings(settings: ResolvedSettings) {
     defaultRunBudgetUsd: settings.defaultRunBudgetUsd,
     sandboxEnabled: settings.sandboxEnabled,
     sandboxImage: settings.sandboxImage,
+    orgPlaybook: settings.orgPlaybook,
     keysEncrypted: settings.keysEncrypted,
   };
 }

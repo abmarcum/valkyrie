@@ -29,7 +29,10 @@ export async function GET(
     return NextResponse.json({ error: "Invalid project ID or file path." }, { status: 400 });
   }
 
-  const project = await prisma.project.findUnique({ where: { id }, select: { tenantId: true } });
+  const project = await prisma.project.findUnique({
+    where: { id },
+    select: { tenantId: true, programmingLanguage: true },
+  });
   if (!project || (auth.user.role !== "admin" && project.tenantId !== auth.user.tenantId)) {
     return NextResponse.json({ error: "Project not found." }, { status: 404 });
   }
@@ -61,7 +64,10 @@ export async function PUT(
     return NextResponse.json({ error: "Invalid project ID." }, { status: 400 });
   }
 
-  const project = await prisma.project.findUnique({ where: { id }, select: { tenantId: true } });
+  const project = await prisma.project.findUnique({
+    where: { id },
+    select: { tenantId: true, programmingLanguage: true },
+  });
   if (!project || (auth.user.role !== "admin" && project.tenantId !== auth.user.tenantId)) {
     return NextResponse.json({ error: "Project not found." }, { status: 404 });
   }
@@ -80,9 +86,11 @@ export async function PUT(
     reason: parsed.data.reason || "Inline manual edit",
   });
 
-  // Refresh OWASP scorecard after manual edit
+  // Refresh OWASP + Quality scorecard after manual edit
   const allFiles = await loadAllProjectFiles(id);
-  const scorecard = buildVerificationScorecard(allFiles);
+  const scorecard = buildVerificationScorecard(allFiles, {
+    language: project.programmingLanguage,
+  });
   await prisma.agentRun
     .update({
       where: { projectId: id },

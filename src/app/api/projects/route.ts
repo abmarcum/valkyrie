@@ -45,6 +45,7 @@ const createProjectSchema = z.object({
   cloud: z.enum(["vercel", "aws", "gcp", "azure", "onprem"]).default("aws"),
   dbPlatform: z.enum(["postgresql", "mysql", "mongodb", "redis", "none"]).default("postgresql"),
   projectScope: z.enum(["small", "medium", "large"]).default("medium"),
+  autopilot: z.boolean().default(false),
   vcsRepoUrl: z.string().trim().max(300).optional(),
   importRepoUrl: z.string().trim().max(300).optional(),
   budgetUsd: z.number().min(0).max(10_000).optional(),
@@ -162,7 +163,9 @@ export async function POST(request: Request) {
       );
       const indexDoc = `# Imported Repository Architectural Index\n\nSource: ${data.importRepoUrl}\nFiles Indexed: ${imported.files.length}\n\n${indexSections.join("\n\n").slice(0, 24_000)}\n`;
 
-      const scorecard = buildVerificationScorecard(imported.files);
+      const scorecard = buildVerificationScorecard(imported.files, {
+        language: imported.detectedLanguage,
+      });
 
       await prisma.project.create({
         data: {
@@ -246,6 +249,7 @@ export async function POST(request: Request) {
         deployTarget: data.cloud,
         dbPlatform: data.dbPlatform,
         projectScope: data.projectScope,
+        autopilot: data.autopilot,
         vcsRepoUrl: data.vcsRepoUrl || null,
         budgetUsd: effectiveBudget,
         tenantId: effectiveTenantId,

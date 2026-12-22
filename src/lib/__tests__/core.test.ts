@@ -31,7 +31,20 @@ import {
 } from "../codegen/security-scan";
 import { resolveFailoverChain, selectModelForTier } from "../codegen/llm";
 import { extractGithubRepoPath } from "../delivery/github-api";
-import { formatEnterpriseSpecification } from "../personas";
+import {
+  buildPersonaSystemPrompt,
+  formatEnterpriseSpecification,
+  getLanguageGuardrails,
+  PERSONAS,
+  selectPersonaForFileRole,
+} from "../personas";
+import {
+  auditEnvVars,
+  computeRequirementTraceability,
+  runAllQualityGates,
+  scanStubsAndTodos,
+  validateImportsAndManifests,
+} from "../codegen/quality-gates";
 import { verifySameOrigin } from "../rate-limit";
 import { signSessionToken, verifySessionToken } from "../auth";
 
@@ -299,5 +312,104 @@ describe("Security Hardening & Performance Checks", () => {
     expect(rules.has("CORS_WILDCARD_CREDENTIALS")).toBe(true);
     expect(rules.has("HARDCODED_SECRET")).toBe(true);
     expect(rules.has("WEAK_RANDOM_SECRET")).toBe(true);
+  });
+});
+
+describe("Specialized Personas & Deterministic Quality Gates", () => {
+  it("routes contract file roles to specialist personas and injects language guardrails + playbook", () => {
+    expect(PERSONAS.length).toBeGreaterThanOrEqual(17);
+    expect(selectPersonaForFileRole("schema")).toBe("db_engineer");
+    expect(selectPersonaForFileRole("ui")).toBe("frontend_engineer");
+    expect(selectPersonaForFileRole("test")).toBe("qa_engineer");
+    expect(selectPersonaForFileRole("service")).toBe("developer_agent");
+
+    expect(getLanguageGuardrails("go")).toContain("context.Context");
+
+    const built = buildPersonaSystemPrompt("data_architect", {
+      orgPlaybook: "All tables must include tenant_id and created_at.",
+      upgradeReasoning: true,
+      override: {
+        personaId: "data_architect",
+        customInstructions: "Use PostgreSQL 16 partitioning.",
+        temperature: 0.05,
+        modelTier: null,
+        enabled: true,
+      },
+    });
+    expect(built.tier).toBe("reasoning");
+    expect(built.temperature).toBe(0.05);
+    expect(built.systemPrompt).toContain("tenant_id");
+    expect(built.systemPrompt).toContain("PostgreSQL 16 partitioning");
+  });
+
+  it("detects stubs, broken relative imports, missing package.json deps, and undocumented env vars", () => {
+    const files = [
+      {
+        path: "package.json",
+        content: JSON.stringify({ dependencies: { zod: "^3.24.0" } }),
+      },
+      {
+        path: "src/index.ts",
+        content: [
+          'import { z } from "zod";',
+          'import express from "express";',
+          'import { missing } from "./doesNotExist";',
+          "const key = process.env.STRIPE_WEBHOOK_SECRET;",
+          "// TODO: finish billing handler",
+          "export const ok = Boolean(z && express && missing && key);",
+        ].join("\n"),
+      },
+      {
+        path: ".env.example",
+        content: "DATABASE_URL=postgres://localhost/app\n",
+      },
+    ];
+
+    const stubs = scanStubsAndTodos(files);
+    expect(stubs.length).toBe(1);
+
+    const impFindings = validateImportsAndManifests(files, "typescript");
+    expect(impFindings.some((f) => f.category === "import")).toBe(true);
+    expect(impFindings.some((f) => f.category === "manifest" && f.message.includes("express"))).toBe(true);
+
+    const envAudit = auditEnvVars(files);
+    expect(envAudit.undocumentedVars).toContain("STRIPE_WEBHOOK_SECRET");
+
+    const report = runAllQualityGates(files, "typescript");
+    expect(report.status).toBe("fail");
+    expect(report.stubCount).toBe(1);
+    expect(report.importIssueCount).toBe(1);
+    expect(report.manifestIssueCount).toBe(1);
+  });
+
+  it("computes PRD FR-*/SEC-* requirement traceability across contract, code, and tests", () => {
+    const files = [
+      {
+        path: "docs/prd.md",
+        content: "- FR-001: Create invoice\n- FR-002: Refund invoice\n- SEC-001: Enforce JWT RBAC\n",
+      },
+      {
+        path: "docs/contract.json",
+        content: JSON.stringify({
+          files: [{ path: "src/invoices.ts", satisfies: ["FR-001", "SEC-001"] }],
+        }),
+      },
+      {
+        path: "src/invoices.ts",
+        content: "// Implements FR-001 and SEC-001\nexport function createInvoice() {}\n",
+      },
+      {
+        path: "src/invoices.test.ts",
+        content: "// Verifies FR-001\n",
+      },
+    ];
+
+    const trace = computeRequirementTraceability(files);
+    expect(trace.totalRequirements).toBe(3);
+    expect(trace.coveredInContract).toBe(2);
+    expect(trace.coveredInCode).toBe(2);
+    expect(trace.coveredInTests).toBe(1);
+    expect(trace.missingIds).toEqual(["FR-002"]);
+    expect(trace.coveragePct).toBe(67);
   });
 });

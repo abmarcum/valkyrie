@@ -3,6 +3,9 @@ import { loadSettings } from "@/lib/settings";
 import {
   buildPersonaSystemPrompt,
   formatEnterpriseSpecification,
+  getPersona,
+  loadPersonaOverridesMap,
+  selectPersonaForFileRole,
   type EnterpriseArchitectureInput,
 } from "@/lib/personas";
 import {
@@ -10,6 +13,7 @@ import {
   buildDependencyContext,
   buildDeterministicScaffolds,
   buildTopologicalWaves,
+  extractPublicSignatures,
   parseArchitectureContract,
   getScopeMaxFiles,
   stripCodeFences,
@@ -21,6 +25,10 @@ import {
   buildVerificationScorecard,
   runStaticSecurityScan,
 } from "@/lib/codegen/security-scan";
+import {
+  auditEnvVars,
+  runAllQualityGates,
+} from "@/lib/codegen/quality-gates";
 import {
   appendRunLog,
   checkProjectBudget,
@@ -35,8 +43,14 @@ import { runSandboxVerification } from "@/lib/delivery/sandbox";
 import { pushFilesAndCreatePr } from "@/lib/delivery/github-api";
 import { isValidFilePath, normalizeVirtualPath } from "@/lib/codegen/path-safety";
 
-async function getProviderConfig(): Promise<{ config: ProviderConfig; sandboxEnabled: boolean; githubToken: string }> {
-  const settings = await loadSettings();
+async function getRuntimeContext(): Promise<{
+  config: ProviderConfig;
+  sandboxEnabled: boolean;
+  githubToken: string;
+  orgPlaybook: string;
+  overrides: Awaited<ReturnType<typeof loadPersonaOverridesMap>>;
+}> {
+  const [settings, overrides] = await Promise.all([loadSettings(), loadPersonaOverridesMap()]);
   return {
     config: {
       provider: settings.selectedProvider,
@@ -48,6 +62,8 @@ async function getProviderConfig(): Promise<{ config: ProviderConfig; sandboxEna
     },
     sandboxEnabled: settings.sandboxEnabled,
     githubToken: settings.githubToken,
+    orgPlaybook: settings.orgPlaybook,
+    overrides,
   };
 }
 
@@ -64,6 +80,15 @@ function parseMultiFileMarkdown(raw: string): Array<{ path: string; content: str
   return results;
 }
 
+function parseEaInput(raw: string | null | undefined): EnterpriseArchitectureInput | null {
+  if (!raw) return null;
+  try {
+    return JSON.parse(raw) as EnterpriseArchitectureInput;
+  } catch {
+    return null;
+  }
+}
+
 export async function markRunStatusStep(
   projectId: string,
   status: string,
@@ -76,10 +101,11 @@ export async function markRunStatusStep(
 }
 
 /**
- * Stage 1: Planning & Architecture Contract Synthesis (PLANNING -> AWAITING_APPROVAL)
+ * Stage 1: Planning, Enterprise ADRs, OpenAPI 3.1 Contract & Dependency DAG
  */
 export async function runPlanningStageStep(projectId: string): Promise<{
   ok: boolean;
+  autopilot: boolean;
   budgetExceeded?: boolean;
   cancelled?: boolean;
   waveCount: number;
@@ -88,7 +114,7 @@ export async function runPlanningStageStep(projectId: string): Promise<{
   "use step";
 
   if (await isRunCancelled(projectId)) {
-    return { ok: false, cancelled: true, waveCount: 0, fileCount: 0 };
+    return { ok: false, autopilot: false, cancelled: true, waveCount: 0, fileCount: 0 };
   }
 
   const project = await prisma.project.findUnique({ where: { id: projectId } });
@@ -97,17 +123,12 @@ export async function runPlanningStageStep(projectId: string): Promise<{
   const budget = await checkProjectBudget(projectId);
   if (!budget.allowed) {
     await appendRunLog(projectId, "Budget Guard", budget.reason || "Budget exceeded", "warning", "BUDGET_EXCEEDED");
-    return { ok: false, budgetExceeded: true, waveCount: 0, fileCount: 0 };
+    return { ok: false, autopilot: project.autopilot, budgetExceeded: true, waveCount: 0, fileCount: 0 };
   }
 
-  let eaInput: EnterpriseArchitectureInput | null = null;
-  if (project.architectureInputJson) {
-    try {
-      eaInput = JSON.parse(project.architectureInputJson) as EnterpriseArchitectureInput;
-    } catch {
-      eaInput = null;
-    }
-  }
+  const eaInput = parseEaInput(project.architectureInputJson);
+  const isEaMode = project.inputMode === "enterprise_architecture";
+  const hasCompliance = Boolean(eaInput?.complianceFrameworks && eaInput.complianceFrameworks.length > 0);
 
   const brief = formatEnterpriseSpecification({
     projectName: project.name,
@@ -120,23 +141,61 @@ export async function runPlanningStageStep(projectId: string): Promise<{
     architectureInput: eaInput,
   });
 
-  const { config } = await getProviderConfig();
+  const { config, orgPlaybook, overrides } = await getRuntimeContext();
 
+  // 1a. Optional Enterprise Architect ADR normalization (when in EA mode)
+  let adrText = "";
+  const eaPersona = buildPersonaSystemPrompt("enterprise_architect", {
+    override: overrides.get("enterprise_architect"),
+    orgPlaybook,
+  });
+  if (isEaMode && eaPersona.enabled) {
+    await appendRunLog(
+      projectId,
+      "Enterprise Architect",
+      "Normalizing Enterprise Architecture constraints, bounded contexts, and regulatory ADRs...",
+      "info",
+      "PLANNING"
+    );
+    const adrRes = await callLlmText({
+      config,
+      systemPrompt: eaPersona.systemPrompt,
+      userPrompt: `${brief}\n\nGenerate docs/adr/0001-enterprise-architecture.md with numbered architectural invariants (INV-001..).`,
+      temperature: eaPersona.temperature,
+      tier: eaPersona.tier,
+    });
+    adrText = adrRes.text.trim();
+    await recordTokenUsage(projectId, adrRes.providerUsed, adrRes.inputTokens, adrRes.outputTokens);
+    await upsertProjectFile({
+      projectId,
+      filePath: "docs/adr/0001-enterprise-architecture.md",
+      content: adrText + "\n",
+      agent: "Enterprise Architect",
+      reason: "Enterprise Architecture Decision Record",
+      role: "docs",
+    });
+    await appendRunLog(projectId, "Enterprise Architect", "Published docs/adr/0001-enterprise-architecture.md.", "success");
+  }
+
+  // 1b. Product Manager PRD with traceable FR-*/NFR-*/SEC-* IDs
   await appendRunLog(
     projectId,
     "Product Manager",
-    `Analyzing ${project.inputMode === "enterprise_architecture" ? "Enterprise Architecture specification" : "one-shot prompt"} and drafting PRD...`,
+    "Drafting traceable Product Requirements Document (FR-*/NFR-*/SEC-*)...",
     "info",
     "PLANNING"
   );
 
-  const pmPersona = buildPersonaSystemPrompt("product_manager");
+  const pmPersona = buildPersonaSystemPrompt("product_manager", {
+    override: overrides.get("product_manager"),
+    orgPlaybook,
+  });
   const prdRes = await callLlmText({
     config,
     systemPrompt: pmPersona.systemPrompt,
-    userPrompt: `${brief}\n\nGenerate the complete Product Requirements Document (docs/prd.md).`,
+    userPrompt: `${brief}${adrText ? `\n\n## Enterprise ADR Invariants\n${adrText.slice(0, 6000)}` : ""}\n\nGenerate docs/prd.md.`,
     temperature: pmPersona.temperature,
-    tier: "reasoning",
+    tier: pmPersona.tier,
   });
   await recordTokenUsage(projectId, prdRes.providerUsed, prdRes.inputTokens, prdRes.outputTokens);
   await upsertProjectFile({
@@ -144,44 +203,80 @@ export async function runPlanningStageStep(projectId: string): Promise<{
     filePath: "docs/prd.md",
     content: prdRes.text.trim() + "\n",
     agent: "Product Manager",
-    reason: "Initial PRD specification",
+    reason: "Initial traceable PRD specification",
     role: "docs",
   });
   await appendRunLog(projectId, "Product Manager", "Completed docs/prd.md.", "success");
 
-  if (await isRunCancelled(projectId)) return { ok: false, cancelled: true, waveCount: 0, fileCount: 0 };
+  if (await isRunCancelled(projectId)) {
+    return { ok: false, autopilot: project.autopilot, cancelled: true, waveCount: 0, fileCount: 0 };
+  }
 
-  // Run Architecture, Data, UI/UX, and Security planning in parallel for low latency
+  // 1c. Parallel Architecture, OpenAPI 3.1 Contract, Data Schema, UI/UX, and Security Threat Model
   await appendRunLog(
     projectId,
     "Software Architect",
-    "Synthesizing System Architecture, Data Schema, UI/UX Spec, and Security Threat Model in parallel...",
+    "Synthesizing Architecture, OpenAPI 3.1 Contract, Data Schema, UI/UX Spec, and Security Threat Model in parallel...",
     "info"
   );
 
-  const archPersona = buildPersonaSystemPrompt("software_architect");
-  const dataPersona = buildPersonaSystemPrompt("data_architect");
-  const uiPersona = buildPersonaSystemPrompt("ui_ux_designer");
-  const secPersona = buildPersonaSystemPrompt("security_engineer");
+  const archPersona = buildPersonaSystemPrompt("software_architect", {
+    override: overrides.get("software_architect"),
+    orgPlaybook,
+  });
+  const apiPersona = buildPersonaSystemPrompt("api_designer", {
+    override: overrides.get("api_designer"),
+    orgPlaybook,
+  });
+  const dataPersona = buildPersonaSystemPrompt("data_architect", {
+    override: overrides.get("data_architect"),
+    orgPlaybook,
+    upgradeReasoning: isEaMode,
+  });
+  const uiPersona = buildPersonaSystemPrompt("ui_ux_designer", {
+    override: overrides.get("ui_ux_designer"),
+    orgPlaybook,
+  });
+  const secPersona = buildPersonaSystemPrompt("security_engineer", {
+    override: overrides.get("security_engineer"),
+    orgPlaybook,
+    upgradeReasoning: isEaMode || hasCompliance,
+  });
 
-  const sharedContext = `${brief}\n\n## Approved PRD\n${prdRes.text.slice(0, 12_000)}`;
+  const sharedContext = [
+    brief,
+    adrText ? `\n## Enterprise ADR\n${adrText.slice(0, 5000)}` : "",
+    `\n## Approved PRD\n${prdRes.text.slice(0, 12_000)}`,
+  ]
+    .filter(Boolean)
+    .join("\n");
 
-  const [archRes, dataRes, uiRes, secRes] = await Promise.all([
+  const [archRes, apiRes, dataRes, uiRes, secRes] = await Promise.all([
     callLlmText({
       config,
       systemPrompt: archPersona.systemPrompt,
       cacheablePrefix: sharedContext,
       userPrompt: `Produce docs/architecture.md for this ${project.programmingLanguage} enterprise application targeting ${project.deployTarget} and ${project.dbPlatform}.`,
       temperature: archPersona.temperature,
-      tier: "reasoning",
+      tier: archPersona.tier,
     }),
+    apiPersona.enabled
+      ? callLlmText({
+          config,
+          systemPrompt: apiPersona.systemPrompt,
+          cacheablePrefix: sharedContext,
+          userPrompt: `Produce canonical OpenAPI 3.1 YAML (docs/openapi.yaml) for '${project.name}'.`,
+          temperature: apiPersona.temperature,
+          tier: apiPersona.tier,
+        })
+      : Promise.resolve(null),
     callLlmText({
       config,
       systemPrompt: dataPersona.systemPrompt,
       cacheablePrefix: sharedContext,
       userPrompt: `Produce docs/database.md for database platform '${project.dbPlatform}'.`,
       temperature: dataPersona.temperature,
-      tier: "fast",
+      tier: dataPersona.tier,
     }),
     callLlmText({
       config,
@@ -189,7 +284,7 @@ export async function runPlanningStageStep(projectId: string): Promise<{
       cacheablePrefix: sharedContext,
       userPrompt: "Assess UI requirements and produce docs/ui_ux.md (or '[NO_UI_REQUIRED]').",
       temperature: uiPersona.temperature,
-      tier: "fast",
+      tier: uiPersona.tier,
     }),
     callLlmText({
       config,
@@ -197,28 +292,42 @@ export async function runPlanningStageStep(projectId: string): Promise<{
       cacheablePrefix: sharedContext,
       userPrompt: "Produce docs/security_threat_model.md with STRIDE threats, RBAC/Auth controls, and OWASP guardrails.",
       temperature: secPersona.temperature,
-      tier: "fast",
+      tier: secPersona.tier,
     }),
   ]);
 
-  await recordBatchTokenUsage(
-    projectId,
-    [archRes, dataRes, uiRes, secRes].map((r) => ({
+  const tokenBatch = [archRes, apiRes, dataRes, uiRes, secRes]
+    .filter((r): r is NonNullable<typeof r> => Boolean(r))
+    .map((r) => ({
       provider: r.providerUsed,
       promptTokens: r.inputTokens,
       completionTokens: r.outputTokens,
-    }))
-  );
+    }));
+  await recordBatchTokenUsage(projectId, tokenBatch);
+
+  const openApiClean = apiRes ? stripCodeFences(apiRes.text) : "";
 
   await Promise.all([
     upsertProjectFile({ projectId, filePath: "docs/architecture.md", content: archRes.text.trim() + "\n", agent: "Software Architect", reason: "Initial system architecture", role: "docs" }),
+    ...(openApiClean
+      ? [
+          upsertProjectFile({
+            projectId,
+            filePath: "docs/openapi.yaml",
+            content: openApiClean,
+            agent: "API Contract Designer",
+            reason: "Canonical OpenAPI 3.1 contract",
+            role: "docs",
+          }),
+        ]
+      : []),
     upsertProjectFile({ projectId, filePath: "docs/database.md", content: dataRes.text.trim() + "\n", agent: "Data Architect", reason: "Initial data architecture", role: "docs" }),
     upsertProjectFile({ projectId, filePath: "docs/ui_ux.md", content: uiRes.text.trim() + "\n", agent: "UI/UX Designer", reason: "Initial UI/UX spec", role: "docs" }),
     upsertProjectFile({ projectId, filePath: "docs/security_threat_model.md", content: secRes.text.trim() + "\n", agent: "Security Engineer", reason: "Initial threat model", role: "docs" }),
   ]);
 
-  // Build machine-readable contract.json & DAG waves
-  await appendRunLog(projectId, "Software Architect", "Building Contract-First Dependency DAG (docs/contract.json)...", "info");
+  // 1d. Machine-Readable Contract & DAG
+  await appendRunLog(projectId, "Software Architect", "Building Contract-First Dependency DAG with FR-* traceability (docs/contract.json)...", "info");
   const { maxFiles, instruction } = getScopeMaxFiles(project.projectScope);
   const contractPrompt = buildContractPrompt({
     language: project.programmingLanguage,
@@ -226,6 +335,7 @@ export async function runPlanningStageStep(projectId: string): Promise<{
     scopeInstruction: instruction,
     prd: prdRes.text,
     architecture: archRes.text,
+    openapi: openApiClean || undefined,
     database: dataRes.text,
     ui: uiRes.text,
     security: secRes.text,
@@ -235,7 +345,7 @@ export async function runPlanningStageStep(projectId: string): Promise<{
     config,
     systemPrompt: archPersona.systemPrompt,
     userPrompt: contractPrompt,
-    temperature: 0.1,
+    temperature: 0.08,
     tier: "reasoning",
   });
   await recordTokenUsage(projectId, contractRes.providerUsed, contractRes.inputTokens, contractRes.outputTokens);
@@ -257,6 +367,8 @@ export async function runPlanningStageStep(projectId: string): Promise<{
     role: "docs",
   });
 
+  const nextStatus = project.autopilot ? "GENERATING" : "AWAITING_APPROVAL";
+
   await prisma.agentRun.update({
     where: { projectId },
     data: {
@@ -270,11 +382,12 @@ export async function runPlanningStageStep(projectId: string): Promise<{
             role: f.role,
             dependsOn: f.dependsOn,
             exports: f.exports,
+            satisfies: f.satisfies || [],
           }))
         ),
       }),
       checkpointJson: JSON.stringify({
-        phase: "AWAITING_APPROVAL",
+        phase: nextStatus,
         completedWaves: [],
         completedFiles: [],
         updatedAt: new Date().toISOString(),
@@ -285,16 +398,23 @@ export async function runPlanningStageStep(projectId: string): Promise<{
   await appendRunLog(
     projectId,
     "System",
-    `Planning complete: ${contract.files.length} modules organized into ${waves.length} dependency wave(s). Paused for human review and approval.`,
+    project.autopilot
+      ? `Planning complete (${contract.files.length} modules, ${waves.length} waves). Autopilot enabled — proceeding directly to synthesis.`
+      : `Planning complete: ${contract.files.length} modules organized into ${waves.length} dependency wave(s). Paused for human review and approval.`,
     "success",
-    "AWAITING_APPROVAL"
+    nextStatus
   );
 
-  return { ok: true, waveCount: waves.length, fileCount: contract.files.length };
+  return {
+    ok: true,
+    autopilot: project.autopilot,
+    waveCount: waves.length,
+    fileCount: contract.files.length,
+  };
 }
 
 /**
- * Stage 2a: Prepare deterministic scaffolds & load latest contract (including any user spec edits).
+ * Stage 2a: Prepare deterministic scaffolds & load latest contract.
  */
 export async function prepareScaffoldsStep(projectId: string): Promise<{
   waves: ContractFileSpec[][];
@@ -336,7 +456,7 @@ export async function prepareScaffoldsStep(projectId: string): Promise<{
   await appendRunLog(
     projectId,
     "Developer Agent",
-    `Approval received. Starting Contract-First DAG synthesis across ${waves.length} topological wave(s)...`,
+    `Starting role-specialized Contract-First DAG synthesis across ${waves.length} topological wave(s)...`,
     "info",
     "GENERATING"
   );
@@ -349,7 +469,7 @@ export async function prepareScaffoldsStep(projectId: string): Promise<{
 }
 
 /**
- * Stage 2b: Synthesize a single topological wave of files with upstream dependency context.
+ * Stage 2b: Synthesize a single topological wave using role-specialized personas & language guardrails.
  */
 export async function synthesizeWaveStep(params: {
   projectId: string;
@@ -380,47 +500,63 @@ export async function synthesizeWaveStep(params: {
 
   const prd = fileMap.get("docs/prd.md") || "";
   const arch = fileMap.get("docs/architecture.md") || "";
+  const openApi = fileMap.get("docs/openapi.yaml") || "";
   const dbDoc = fileMap.get("docs/database.md") || "";
+  const uiDoc = fileMap.get("docs/ui_ux.md") || "";
   const secDoc = fileMap.get("docs/security_threat_model.md") || "";
 
   const cacheablePrefix = [
     `# Project: ${project.name} (${project.programmingLanguage} / ${project.deployTarget} / ${project.dbPlatform})`,
     `Module Name: ${moduleName}`,
     sharedContracts ? `\n## Shared Architecture Contracts\n${sharedContracts}` : "",
-    prd ? `\n## PRD Summary\n${prd.slice(0, 4500)}` : "",
-    arch ? `\n## Architecture Summary\n${arch.slice(0, 5000)}` : "",
+    openApi ? `\n## Canonical OpenAPI 3.1 Contract\n${openApi.slice(0, 4500)}` : "",
+    prd ? `\n## PRD Summary\n${prd.slice(0, 4000)}` : "",
+    arch ? `\n## Architecture Summary\n${arch.slice(0, 4500)}` : "",
     dbDoc ? `\n## Database Schema\n${dbDoc.slice(0, 3500)}` : "",
+    uiDoc && !uiDoc.includes("[NO_UI_REQUIRED]") ? `\n## UI/UX Spec\n${uiDoc.slice(0, 2500)}` : "",
     secDoc ? `\n## Security Controls\n${secDoc.slice(0, 2500)}` : "",
   ]
     .filter(Boolean)
     .join("\n");
 
-  const { config } = await getProviderConfig();
-  const devPersona = buildPersonaSystemPrompt("developer_agent");
+  const { config, orgPlaybook, overrides } = await getRuntimeContext();
 
   await appendRunLog(
     projectId,
     "Developer Agent",
-    `Wave ${waveIndex + 1}/${totalWaves}: synthesizing ${waveFiles.map((f) => f.path).join(", ")}`,
+    `Wave ${waveIndex + 1}/${totalWaves}: synthesizing ${waveFiles.map((f) => `${f.path} [${f.role}]`).join(", ")}`,
     "info"
   );
 
   const generatedPaths: string[] = [];
 
-  // Bounded parallel generation within the wave (3 concurrent files at a time)
   for (let i = 0; i < waveFiles.length; i += 3) {
     const batch = waveFiles.slice(i, i + 3);
     const results = await Promise.all(
       batch.map(async (spec) => {
+        const specialistId = selectPersonaForFileRole(spec.role);
+        const specialistMeta = getPersona(specialistId);
+        const personaCfg = buildPersonaSystemPrompt(specialistId, {
+          language: project.programmingLanguage,
+          override: overrides.get(specialistId),
+          orgPlaybook,
+        });
+
         const depContext = buildDependencyContext(spec, fileMap, 14_000);
+        const satisfiesNote =
+          spec.satisfies && spec.satisfies.length > 0
+            ? `PRD Requirements Satisfied: ${spec.satisfies.join(", ")} (reference these IDs in concise doc/test comments)`
+            : "";
+
         const prompt = [
           `Synthesize the complete, production-ready source code for file: \`${spec.path}\``,
           `Role: ${spec.role}`,
           `Responsibility: ${spec.description}`,
+          satisfiesNote,
           spec.exports.length > 0 ? `Required Exported Symbols: ${spec.exports.join(", ")}` : "",
           depContext ? `\n## Upstream Dependencies & Signatures\n${depContext}` : "",
           "\nSTRICT RULES:",
-          "- Match every upstream import path, type, struct field, and function signature verbatim.",
+          "- Match every upstream import path, type, struct field, OpenAPI route, and function signature verbatim.",
           "- Zero '// TODO' stubs, placeholders, or omitted code.",
           "- Parameterize all SQL queries; never hardcode secrets or disable TLS verification.",
           "- Output ONLY the raw file contents (no markdown prose).",
@@ -430,11 +566,11 @@ export async function synthesizeWaveStep(params: {
 
         const res = await callLlmText({
           config,
-          systemPrompt: devPersona.systemPrompt,
+          systemPrompt: personaCfg.systemPrompt,
           cacheablePrefix,
           userPrompt: prompt,
-          temperature: devPersona.temperature,
-          tier: "coding",
+          temperature: personaCfg.temperature,
+          tier: personaCfg.tier,
         });
 
         const cleanContent = stripCodeFences(res.text);
@@ -442,8 +578,8 @@ export async function synthesizeWaveStep(params: {
           projectId,
           filePath: spec.path,
           content: cleanContent,
-          agent: "Developer Agent",
-          reason: `Wave ${waveIndex + 1} DAG synthesis`,
+          agent: specialistMeta.name,
+          reason: `Wave ${waveIndex + 1} (${spec.role}) synthesis`,
           role: spec.role,
         });
         return {
@@ -469,7 +605,7 @@ export async function synthesizeWaveStep(params: {
     }
   }
 
-  // Persist wave checkpoint
+  // Persist wave checkpoint + instant zero-cost wave sanity check
   const run = await prisma.agentRun.findUnique({ where: { projectId }, select: { checkpointJson: true } });
   let completedWaves: number[] = [];
   let completedFiles: string[] = [];
@@ -508,13 +644,134 @@ export async function synthesizeWaveStep(params: {
 }
 
 /**
- * Stage 3: Deterministic OWASP Security Scan & Surgical Self-Healing (AUDITING)
+ * Stage 3: Principal Code Reviewer (Static Quality Gates + Surgical Fixes) & Compliance Auditor
+ */
+export async function runCodeReviewAndComplianceStep(projectId: string): Promise<{
+  qualityStatus: "pass" | "warn" | "fail";
+  complianceGenerated: boolean;
+}> {
+  "use step";
+
+  const project = await prisma.project.findUnique({ where: { id: projectId } });
+  if (!project) throw new Error(`Project '${projectId}' not found.`);
+
+  const { config, orgPlaybook, overrides } = await getRuntimeContext();
+  const reviewerCfg = buildPersonaSystemPrompt("code_reviewer", {
+    language: project.programmingLanguage,
+    override: overrides.get("code_reviewer"),
+    orgPlaybook,
+  });
+
+  await appendRunLog(
+    projectId,
+    "Principal Code Reviewer",
+    "Running zero-cost static quality gates (stubs, relative imports, manifest deps, env vars, FR-* traceability)...",
+    "info",
+    "REVIEWING"
+  );
+
+  let files = await loadAllProjectFiles(projectId);
+  let quality = runAllQualityGates(files, project.programmingLanguage);
+
+  if (reviewerCfg.enabled && (quality.findings.length > 0 || quality.traceability.missingIds.length > 0)) {
+    const budget = await checkProjectBudget(projectId);
+    if (budget.allowed) {
+      const findingLines = quality.findings
+        .slice(0, 25)
+        .map((f) => `[${f.category.toUpperCase()}/${f.severity.toUpperCase()}] ${f.file}${f.line ? `:${f.line}` : ""} - ${f.message}`)
+        .join("\n");
+      const missingNote =
+        quality.traceability.missingIds.length > 0
+          ? `\nPRD requirement IDs with missing references: ${quality.traceability.missingIds.join(", ")}`
+          : "";
+
+      await appendRunLog(
+        projectId,
+        "Principal Code Reviewer",
+        `Found ${quality.findings.length} static quality finding(s) (PRD coverage ${quality.traceability.coveragePct}%). Launching surgical review loop...`,
+        "warning"
+      );
+
+      await runDbAgentLoop({
+        projectId,
+        agentName: "Principal Code Reviewer",
+        language: project.programmingLanguage,
+        systemPrompt: reviewerCfg.systemPrompt,
+        initialPrompt: `Resolve all static quality findings below using read_file, edit_file (or write_file for .env.example), and verify with run_quality_gates:\n\n${findingLines || "(No static findings; address missing PRD traceability)"}${missingNote}`,
+        providerConfig: config,
+        temperature: reviewerCfg.temperature,
+        maxTurns: 6,
+      });
+
+      files = await loadAllProjectFiles(projectId);
+      quality = runAllQualityGates(files, project.programmingLanguage);
+    }
+  }
+
+  await appendRunLog(
+    projectId,
+    "Principal Code Reviewer",
+    `Code review complete: ${quality.stubCount} stub(s), ${quality.importIssueCount} import issue(s), ${quality.manifestIssueCount} manifest issue(s), PRD traceability ${quality.traceability.coveragePct}%.`,
+    quality.status === "pass" ? "success" : "warning"
+  );
+
+  // Compliance Auditor (auto-activated when regulatory frameworks are configured)
+  const eaInput = parseEaInput(project.architectureInputJson);
+  const frameworks = eaInput?.complianceFrameworks || [];
+  let complianceGenerated = false;
+  const compCfg = buildPersonaSystemPrompt("compliance_auditor", {
+    override: overrides.get("compliance_auditor"),
+    orgPlaybook,
+  });
+
+  if (frameworks.length > 0 && compCfg.enabled) {
+    await appendRunLog(
+      projectId,
+      "Compliance Auditor",
+      `Generating regulatory compliance evidence matrix for ${frameworks.join(", ")}...`,
+      "info"
+    );
+
+    const codeSignatures = files
+      .filter((f) => !f.path.startsWith("docs/"))
+      .slice(0, 20)
+      .map((f) => `### ${f.path}\n${extractPublicSignatures(f.path, f.content).slice(0, 800)}`)
+      .join("\n\n");
+
+    const compRes = await callLlmText({
+      config,
+      systemPrompt: compCfg.systemPrompt,
+      userPrompt: `Audit '${project.name}' (${project.programmingLanguage}) for compliance frameworks: ${frameworks.join(", ")}.\n\nSecurity Threat Model:\n${(files.find((f) => f.path === "docs/security_threat_model.md")?.content || "").slice(0, 3500)}\n\nGenerated Code Signatures:\n${codeSignatures.slice(0, 12_000)}\n\nProduce docs/compliance_evidence.md.`,
+      temperature: compCfg.temperature,
+      tier: compCfg.tier,
+    });
+    await recordTokenUsage(projectId, compRes.providerUsed, compRes.inputTokens, compRes.outputTokens);
+    await upsertProjectFile({
+      projectId,
+      filePath: "docs/compliance_evidence.md",
+      content: compRes.text.trim() + "\n",
+      agent: "Compliance Auditor",
+      reason: `Compliance evidence (${frameworks.join(", ")})`,
+      role: "docs",
+    });
+    complianceGenerated = true;
+    await appendRunLog(projectId, "Compliance Auditor", "Published docs/compliance_evidence.md.", "success");
+  }
+
+  return { qualityStatus: quality.status, complianceGenerated };
+}
+
+/**
+ * Stage 4: Deterministic OWASP Security Scan & Surgical Self-Healing (AUDITING)
  */
 export async function runSecurityAuditStep(projectId: string): Promise<{
   highCount: number;
   mediumCount: number;
 }> {
   "use step";
+
+  const project = await prisma.project.findUnique({ where: { id: projectId } });
+  const language = project?.programmingLanguage || "typescript";
 
   await appendRunLog(projectId, "Security Architect", "Running deterministic OWASP static security scan...", "info", "AUDITING");
 
@@ -533,12 +790,17 @@ export async function runSecurityAuditStep(projectId: string): Promise<{
       "warning"
     );
 
-    const { config } = await getProviderConfig();
-    const secArch = buildPersonaSystemPrompt("security_architect");
+    const { config, orgPlaybook, overrides } = await getRuntimeContext();
+    const secArch = buildPersonaSystemPrompt("security_architect", {
+      language,
+      override: overrides.get("security_architect"),
+      orgPlaybook,
+    });
 
     await runDbAgentLoop({
       projectId,
       agentName: "Security Architect",
+      language,
       systemPrompt: secArch.systemPrompt,
       initialPrompt: `Remediate all of the following OWASP static security findings using read_file and edit_file, then call run_security_scan to confirm zero findings remain:\n\n${summary}`,
       providerConfig: config,
@@ -566,7 +828,7 @@ export async function runSecurityAuditStep(projectId: string): Promise<{
 }
 
 /**
- * Stage 4: Optional Vercel Sandbox Build & Test Verification + Surgical QA Self-Healing (VERIFYING)
+ * Stage 5: Verification Scorecard & Optional Vercel Sandbox Build/Test Execution (VERIFYING)
  */
 export async function runVerificationStep(projectId: string): Promise<{
   executed: boolean;
@@ -578,14 +840,14 @@ export async function runVerificationStep(projectId: string): Promise<{
   const project = await prisma.project.findUnique({ where: { id: projectId } });
   if (!project) throw new Error(`Project '${projectId}' not found.`);
 
-  const { config, sandboxEnabled } = await getProviderConfig();
+  const { config, sandboxEnabled, orgPlaybook, overrides } = await getRuntimeContext();
 
   await appendRunLog(
     projectId,
     "QA Engineer",
     sandboxEnabled
       ? "Spinning up isolated Vercel Sandbox microVM for live build & test verification..."
-      : "Computing static verification scorecard (enable Vercel Sandbox in /admin for live microVM build/test execution)...",
+      : "Computing OWASP + deterministic quality scorecard (enable Vercel Sandbox in /admin for live microVM build/test execution)...",
     "info",
     "VERIFYING"
   );
@@ -597,7 +859,6 @@ export async function runVerificationStep(projectId: string): Promise<{
     enabled: sandboxEnabled,
   });
 
-  // One surgical self-healing round if sandbox build or tests failed
   if (sandboxRes.executed && (!sandboxRes.buildPassed || !sandboxRes.testsPassed) && sandboxRes.errors.length > 0) {
     await appendRunLog(
       projectId,
@@ -606,10 +867,15 @@ export async function runVerificationStep(projectId: string): Promise<{
       "warning"
     );
 
-    const qaPersona = buildPersonaSystemPrompt("qa_engineer");
+    const qaPersona = buildPersonaSystemPrompt("qa_engineer", {
+      language: project.programmingLanguage,
+      override: overrides.get("qa_engineer"),
+      orgPlaybook,
+    });
     await runDbAgentLoop({
       projectId,
       agentName: "QA Engineer",
+      language: project.programmingLanguage,
       systemPrompt: qaPersona.systemPrompt,
       initialPrompt: `The ${project.programmingLanguage} project failed automated verification in Vercel Sandbox.\n\nErrors:\n${sandboxRes.errors.join("\n\n")}\n\nLogs:\n${sandboxRes.logs.join("\n").slice(0, 4000)}\n\nUse list_files, read_file, and edit_file to fix the root cause without deleting legitimate tests.`,
       providerConfig: config,
@@ -626,6 +892,7 @@ export async function runVerificationStep(projectId: string): Promise<{
   }
 
   const scorecard = buildVerificationScorecard(files, {
+    language: project.programmingLanguage,
     buildStatus: !sandboxRes.executed ? "pending" : sandboxRes.buildPassed ? "pass" : "fail",
     buildSummary: sandboxRes.buildSummary,
     testStatus: !sandboxRes.executed ? "pending" : sandboxRes.testsPassed ? "pass" : "fail",
@@ -642,7 +909,7 @@ export async function runVerificationStep(projectId: string): Promise<{
     "QA Engineer",
     sandboxRes.executed
       ? `Sandbox verification complete: Build=${scorecard.build.status.toUpperCase()}, Tests=${scorecard.tests.status.toUpperCase()}.`
-      : "Static verification scorecard updated.",
+      : "Static OWASP & quality verification scorecard updated.",
     scorecard.overallStatus === "fail" ? "warning" : "success"
   );
 
@@ -654,7 +921,7 @@ export async function runVerificationStep(projectId: string): Promise<{
 }
 
 /**
- * Stage 5: SRE IaC, GitHub Actions CI, and Technical Documentation (DOCUMENTING -> ACTIVE)
+ * Stage 6: Code-Aware SRE IaC, Observability/FinOps, and Grounded Technical Docs (DOCUMENTING -> ACTIVE)
  */
 export async function generateSreAndDocsStep(projectId: string): Promise<void> {
   "use step";
@@ -665,21 +932,45 @@ export async function generateSreAndDocsStep(projectId: string): Promise<void> {
   await appendRunLog(
     projectId,
     "Site Reliability Engineer",
-    `Synthesizing Docker, Kubernetes, Terraform (${project.deployTarget}), GitHub Actions CI, README.md, and OpenAPI docs...`,
+    `Synthesizing code-grounded Docker, K8s, Terraform (${project.deployTarget}), CI, SLO Alerts, FinOps report, README, and .env.example...`,
     "info",
     "DOCUMENTING"
   );
 
   const files = await loadAllProjectFiles(projectId);
   const fileListSummary = files.map((f) => `- ${f.path} (${f.role})`).join("\n");
-  const prd = files.find((f) => f.path === "docs/prd.md")?.content.slice(0, 3000) || "";
-  const arch = files.find((f) => f.path === "docs/architecture.md")?.content.slice(0, 3500) || "";
+  const prd = files.find((f) => f.path === "docs/prd.md")?.content.slice(0, 2800) || "";
+  const arch = files.find((f) => f.path === "docs/architecture.md")?.content.slice(0, 3000) || "";
+  const openApi = files.find((f) => f.path === "docs/openapi.yaml")?.content.slice(0, 4000) || "";
 
-  const { config } = await getProviderConfig();
-  const srePersona = buildPersonaSystemPrompt("sre");
-  const writerPersona = buildPersonaSystemPrompt("tech_writer");
+  // Extract real manifests, handler signatures, and detected env vars so SRE & Docs match actual code!
+  const manifestAndHandlerContext = files
+    .filter((f) => f.role === "config" || f.role === "handler")
+    .slice(0, 10)
+    .map((f) => `### ${f.path}\n${extractPublicSignatures(f.path, f.content).slice(0, 1500)}`)
+    .join("\n\n");
 
-  const [sreRes, docsRes] = await Promise.all([
+  const envAudit = auditEnvVars(files);
+  const envListText =
+    envAudit.detectedVars.length > 0
+      ? envAudit.detectedVars.join(", ")
+      : "PORT, DATABASE_URL, JWT_SECRET";
+
+  const { config, orgPlaybook, overrides } = await getRuntimeContext();
+  const srePersona = buildPersonaSystemPrompt("sre", {
+    override: overrides.get("sre"),
+    orgPlaybook,
+  });
+  const obsPersona = buildPersonaSystemPrompt("observability_finops", {
+    override: overrides.get("observability_finops"),
+    orgPlaybook,
+  });
+  const writerPersona = buildPersonaSystemPrompt("tech_writer", {
+    override: overrides.get("tech_writer"),
+    orgPlaybook,
+  });
+
+  const [sreRes, obsRes, docsRes] = await Promise.all([
     callLlmText({
       config,
       systemPrompt: srePersona.systemPrompt,
@@ -687,6 +978,11 @@ export async function generateSreAndDocsStep(projectId: string): Promise<void> {
 
 Workspace files:
 ${fileListSummary}
+
+Detected Environment Variables: ${envListText}
+
+Real Manifests & Entrypoint Signatures:
+${manifestAndHandlerContext.slice(0, 9000)}
 
 Output EXACTLY these 6 files separated by '## <path>' headers:
 ## Dockerfile
@@ -696,36 +992,66 @@ Output EXACTLY these 6 files separated by '## <path>' headers:
 ## deploy/terraform/main.tf
 ## .github/workflows/ci.yml`,
       temperature: srePersona.temperature,
-      tier: "fast",
+      tier: srePersona.tier,
     }),
-    callLlmText({
-      config,
-      systemPrompt: writerPersona.systemPrompt,
-      userPrompt: `Generate complete documentation for '${project.name}' (${project.programmingLanguage}, cloud: ${project.deployTarget}, db: ${project.dbPlatform}).
-
-PRD excerpt:
-${prd}
+    obsPersona.enabled
+      ? callLlmText({
+          config,
+          systemPrompt: obsPersona.systemPrompt,
+          userPrompt: `Generate SLO alerting rules and an itemized Cloud FinOps estimate for '${project.name}' (${project.programmingLanguage}, cloud: ${project.deployTarget}, db: ${project.dbPlatform}, scope: ${project.projectScope}).
 
 Architecture excerpt:
 ${arch}
 
+Output EXACTLY these 2 files separated by '## <path>' headers:
+## deploy/observability/alerts.yml
+## docs/finops.md`,
+          temperature: obsPersona.temperature,
+          tier: obsPersona.tier,
+        })
+      : Promise.resolve(null),
+    callLlmText({
+      config,
+      systemPrompt: writerPersona.systemPrompt,
+      userPrompt: `Generate complete, accurate documentation and .env.example for '${project.name}' (${project.programmingLanguage}, cloud: ${project.deployTarget}, db: ${project.dbPlatform}).
+
+PRD excerpt:
+${prd}
+
+OpenAPI 3.1 Contract:
+${openApi}
+
+Detected Environment Variables (MUST ALL be documented in .env.example and README.md):
+${envListText}
+
+Real Manifests & Handler Signatures:
+${manifestAndHandlerContext.slice(0, 7000)}
+
 Workspace files:
 ${fileListSummary}
 
-Output EXACTLY these 2 files separated by '## <path>' headers:
+Output EXACTLY these 3 files separated by '## <path>' headers:
 ## README.md
-## docs/api.md`,
+## docs/api.md
+## .env.example`,
       temperature: writerPersona.temperature,
-      tier: "fast",
+      tier: writerPersona.tier,
     }),
   ]);
 
-  await recordBatchTokenUsage(projectId, [
-    { provider: sreRes.providerUsed, promptTokens: sreRes.inputTokens, completionTokens: sreRes.outputTokens },
-    { provider: docsRes.providerUsed, promptTokens: docsRes.inputTokens, completionTokens: docsRes.outputTokens },
-  ]);
+  await recordBatchTokenUsage(
+    projectId,
+    [sreRes, obsRes, docsRes]
+      .filter((r): r is NonNullable<typeof r> => Boolean(r))
+      .map((r) => ({
+        provider: r.providerUsed,
+        promptTokens: r.inputTokens,
+        completionTokens: r.outputTokens,
+      }))
+  );
 
   const sreFiles = parseMultiFileMarkdown(sreRes.text);
+  const obsFiles = obsRes ? parseMultiFileMarkdown(obsRes.text) : [];
   const docFiles = parseMultiFileMarkdown(docsRes.text);
 
   await Promise.all([
@@ -735,8 +1061,18 @@ Output EXACTLY these 2 files separated by '## <path>' headers:
         filePath: f.path,
         content: f.content,
         agent: "Site Reliability Engineer",
-        reason: "SRE IaC & CI synthesis",
+        reason: "Code-grounded SRE IaC & CI synthesis",
         role: "infra",
+      })
+    ),
+    ...obsFiles.map((f) =>
+      upsertProjectFile({
+        projectId,
+        filePath: f.path,
+        content: f.content,
+        agent: "Observability & FinOps Architect",
+        reason: "SLO alerts & FinOps estimate",
+        role: f.path.endsWith(".md") ? "docs" : "infra",
       })
     ),
     ...docFiles.map((f) =>
@@ -745,13 +1081,13 @@ Output EXACTLY these 2 files separated by '## <path>' headers:
         filePath: f.path,
         content: f.content,
         agent: "Technical Writer",
-        reason: "Documentation synthesis",
-        role: "docs",
+        reason: "Code-grounded documentation & .env.example",
+        role: f.path === ".env.example" ? "config" : "docs",
       })
     ),
   ]);
 
-  // Refresh final verification scorecard preserving prior build/test status
+  // Refresh final verification scorecard (now with .env.example & complete files!)
   const updatedFiles = await loadAllProjectFiles(projectId);
   const run = await prisma.agentRun.findUnique({ where: { projectId }, select: { verificationJson: true } });
   let prevBuild: { status: "pass" | "fail" | "pending"; summary: string } | undefined;
@@ -767,6 +1103,7 @@ Output EXACTLY these 2 files separated by '## <path>' headers:
   }
 
   const finalScorecard = buildVerificationScorecard(updatedFiles, {
+    language: project.programmingLanguage,
     buildStatus: prevBuild?.status,
     buildSummary: prevBuild?.summary,
     testStatus: prevTests?.status,
@@ -787,7 +1124,7 @@ Output EXACTLY these 2 files separated by '## <path>' headers:
   await appendRunLog(
     projectId,
     "System",
-    `Enterprise application ready (${updatedFiles.length} total files). You can inspect diffs, iterate surgically, export ZIP, or open a GitHub PR.`,
+    `Enterprise application ready (${updatedFiles.length} total files; PRD coverage ${finalScorecard.quality?.traceability.coveragePct ?? 100}%).`,
     "success",
     "ACTIVE"
   );
@@ -821,13 +1158,18 @@ export async function runIterationStep(params: {
     "GENERATING"
   );
 
-  const { config, sandboxEnabled, githubToken } = await getProviderConfig();
-  const devPersona = buildPersonaSystemPrompt("developer_agent");
+  const { config, sandboxEnabled, githubToken, orgPlaybook, overrides } = await getRuntimeContext();
+  const devPersona = buildPersonaSystemPrompt("developer_agent", {
+    language: project.programmingLanguage,
+    override: overrides.get("developer_agent"),
+    orgPlaybook,
+  });
 
   const loopRes = await runDbAgentLoop({
     projectId,
     agentName: "Iteration Agent",
-    systemPrompt: `${devPersona.systemPrompt}\n\nYou are performing a targeted surgical follow-up iteration on an existing enterprise workspace. Inspect relevant files with list_files and read_file first, then apply minimal clean edits via edit_file (or write_file for new files), and call run_security_scan before finishing.`,
+    language: project.programmingLanguage,
+    systemPrompt: `${devPersona.systemPrompt}\n\nYou are performing a targeted surgical follow-up iteration on an existing enterprise workspace. Inspect relevant files with list_files and read_file first, apply minimal clean edits via edit_file (or write_file for new files), and call run_quality_gates and run_security_scan before finishing.`,
     initialPrompt: `Apply the following user change request to the '${project.name}' (${project.programmingLanguage}) codebase:\n\n${instruction}`,
     providerConfig: config,
     temperature: 0.15,
@@ -842,6 +1184,7 @@ export async function runIterationStep(params: {
   });
 
   const scorecard = buildVerificationScorecard(files, {
+    language: project.programmingLanguage,
     buildStatus: !sandboxRes.executed ? "pending" : sandboxRes.buildPassed ? "pass" : "fail",
     buildSummary: sandboxRes.buildSummary,
     testStatus: !sandboxRes.executed ? "pending" : sandboxRes.testsPassed ? "pass" : "fail",
@@ -901,20 +1244,23 @@ export async function runSpecRevisionStep(projectId: string, feedback: string): 
 
   await appendRunLog(projectId, "Software Architect", `Revising specifications per feedback: "${feedback.slice(0, 140)}"`, "info");
 
-  const { config } = await getProviderConfig();
-  const archPersona = buildPersonaSystemPrompt("software_architect");
+  const { config, orgPlaybook, overrides } = await getRuntimeContext();
+  const archPersona = buildPersonaSystemPrompt("software_architect", {
+    override: overrides.get("software_architect"),
+    orgPlaybook,
+  });
 
   const loopRes = await runDbAgentLoop({
     projectId,
     agentName: "Software Architect",
-    systemPrompt: `${archPersona.systemPrompt}\n\nRevise only the specification documents under docs/ (prd.md, architecture.md, database.md, ui_ux.md, security_threat_model.md, contract.json) to satisfy the user's feedback.`,
+    language: project.programmingLanguage,
+    systemPrompt: `${archPersona.systemPrompt}\n\nRevise only the specification documents under docs/ (prd.md, architecture.md, openapi.yaml, database.md, ui_ux.md, security_threat_model.md, contract.json) to satisfy the user's feedback.`,
     initialPrompt: `Update the project specification documents in docs/ based on this user feedback:\n\n${feedback}`,
     providerConfig: config,
     temperature: 0.2,
     maxTurns: 6,
   });
 
-  // Re-parse docs/contract.json so DAG visualization reflects any updates
   const files = await loadAllProjectFiles(projectId);
   const contractFile = files.find((f) => f.path === "docs/contract.json");
   const { maxFiles } = getScopeMaxFiles(project.projectScope);
@@ -939,6 +1285,7 @@ export async function runSpecRevisionStep(projectId: string, feedback: string): 
             role: f.role,
             dependsOn: f.dependsOn,
             exports: f.exports,
+            satisfies: f.satisfies || [],
           }))
         ),
       }),

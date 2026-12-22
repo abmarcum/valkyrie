@@ -54,6 +54,7 @@ interface RunDetails {
 const ACTIVE_POLL_STATUSES = new Set([
   "PLANNING",
   "GENERATING",
+  "REVIEWING",
   "AUDITING",
   "VERIFYING",
   "DOCUMENTING",

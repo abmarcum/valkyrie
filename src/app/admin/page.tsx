@@ -31,6 +31,19 @@ interface UserRow {
   tenant: { name: string };
 }
 
+interface PersonaRow {
+  id: string;
+  name: string;
+  stage: "planning" | "synthesis" | "review" | "delivery";
+  description: string;
+  defaultTemperature: number;
+  defaultTier: "reasoning" | "coding" | "fast";
+  customInstructions: string;
+  temperature: number | null;
+  modelTier: "reasoning" | "coding" | "fast" | null;
+  enabled: boolean;
+}
+
 export default function AdminPage() {
   const router = useRouter();
   const { toasts, toast, dismiss } = useToast();
@@ -49,8 +62,14 @@ export default function AdminPage() {
   const [githubToken, setGithubToken] = useState("");
   const [defaultRunBudgetUsd, setDefaultRunBudgetUsd] = useState("5.00");
   const [sandboxEnabled, setSandboxEnabled] = useState(false);
+  const [orgPlaybook, setOrgPlaybook] = useState("");
   const [keysEncrypted, setKeysEncrypted] = useState(true);
   const [savingSettings, setSavingSettings] = useState(false);
+
+  // Persona tuning state
+  const [personas, setPersonas] = useState<PersonaRow[]>([]);
+  const [selectedPersonaId, setSelectedPersonaId] = useState<string>("developer_agent");
+  const [savingPersona, setSavingPersona] = useState(false);
 
   // New tenant / user state
   const [newTenantName, setNewTenantName] = useState("");
@@ -61,11 +80,12 @@ export default function AdminPage() {
   const [newUserTenant, setNewUserTenant] = useState("acme-corp");
 
   const loadAll = async () => {
-    const [settingsRes, statsRes, tenantsRes, usersRes] = await Promise.all([
+    const [settingsRes, statsRes, tenantsRes, usersRes, personasRes] = await Promise.all([
       fetch("/api/admin/settings"),
       fetch("/api/admin/stats"),
       fetch("/api/admin/tenants"),
       fetch("/api/admin/users"),
+      fetch("/api/admin/personas"),
     ]);
     if (settingsRes.ok) {
       const s = await settingsRes.json();
@@ -77,6 +97,7 @@ export default function AdminPage() {
       setGithubToken(s.githubToken || "");
       setDefaultRunBudgetUsd(String(s.defaultRunBudgetUsd ?? 5));
       setSandboxEnabled(Boolean(s.sandboxEnabled));
+      setOrgPlaybook(s.orgPlaybook || "");
       setKeysEncrypted(Boolean(s.keysEncrypted));
     }
     if (statsRes.ok) setStats(await statsRes.json());
@@ -86,6 +107,7 @@ export default function AdminPage() {
       if (t[0]) setNewUserTenant(t[0].id);
     }
     if (usersRes.ok) setUsers(await usersRes.json());
+    if (personasRes.ok) setPersonas(await personasRes.json());
   };
 
   useEffect(() => {
@@ -117,6 +139,7 @@ export default function AdminPage() {
           githubToken,
           defaultRunBudgetUsd: Number(defaultRunBudgetUsd) || 0,
           sandboxEnabled,
+          orgPlaybook,
         }),
       });
       if (res.ok) {
@@ -184,6 +207,41 @@ export default function AdminPage() {
     if (res.ok) {
       toast("Updated user role.", "success");
       await loadAll();
+    }
+  };
+
+  const activePersona = personas.find((p) => p.id === selectedPersonaId) || personas[0] || null;
+
+  const updateLocalPersona = (patch: Partial<PersonaRow>) => {
+    if (!activePersona) return;
+    setPersonas((prev) =>
+      prev.map((p) => (p.id === activePersona.id ? { ...p, ...patch } : p))
+    );
+  };
+
+  const handleSavePersona = async () => {
+    if (!activePersona) return;
+    setSavingPersona(true);
+    try {
+      const res = await fetch("/api/admin/personas", {
+        method: "PUT",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({
+          personaId: activePersona.id,
+          customInstructions: activePersona.customInstructions,
+          temperature: activePersona.temperature,
+          modelTier: activePersona.modelTier,
+          enabled: activePersona.enabled,
+        }),
+      });
+      if (res.ok) {
+        toast(`Saved "${activePersona.name}" persona override.`, "success");
+      } else {
+        const d = await res.json().catch(() => ({}));
+        toast(d.error || "Failed to save persona override.", "error");
+      }
+    } finally {
+      setSavingPersona(false);
     }
   };
 
@@ -345,14 +403,151 @@ export default function AdminPage() {
             </div>
           </label>
 
+          <div>
+            <label className="block text-xs font-medium text-[#6E6E73] mb-1">
+              Organization Engineering Playbook (Injected into All Personas)
+            </label>
+            <textarea
+              rows={3}
+              value={orgPlaybook}
+              onChange={(e) => setOrgPlaybook(e.target.value)}
+              placeholder="e.g. Always use OpenTelemetry tracing, prefer Zod for TS validation, log JSON with trace_id, forbid raw SQL string concatenation, use Terraform AWS provider ~> 5.0..."
+              className="w-full bg-[#FAFAFC] border border-[#D2D2D7] rounded-2xl px-3.5 py-2.5 text-xs focus:outline-none focus:bg-white focus:border-[#0071E3]"
+            />
+          </div>
+
           <button
             type="submit"
             disabled={savingSettings}
             className="px-6 py-2.5 rounded-full bg-[#0071E3] hover:bg-[#0077ED] text-white text-xs font-semibold disabled:opacity-50 cursor-pointer"
           >
-            {savingSettings ? "Encrypting & Saving…" : "Save Vault Settings"}
+            {savingSettings ? "Encrypting & Saving…" : "Save Vault & Playbook Settings"}
           </button>
         </form>
+
+        {/* Per-Persona Specialist Tuning */}
+        {personas.length > 0 && activePersona && (
+          <section className="bg-white border border-black/[0.06] rounded-3xl p-6 shadow-[0_2px_16px_rgba(0,0,0,0.04)] space-y-5">
+            <div>
+              <h2 className="text-base font-semibold">
+                Agent Personas &amp; Specialist Tuning ({personas.length} Agents)
+              </h2>
+              <p className="text-xs text-[#6E6E73] mt-0.5">
+                Customize temperature, model tier, enablement, and domain instructions for each individual agent.
+              </p>
+            </div>
+
+            <div className="grid grid-cols-1 lg:grid-cols-12 gap-5 items-start">
+              <div className="lg:col-span-5 space-y-1.5 max-h-96 overflow-y-auto custom-scrollbar pr-1">
+                {personas.map((p) => (
+                  <button
+                    key={p.id}
+                    type="button"
+                    onClick={() => setSelectedPersonaId(p.id)}
+                    className={`w-full text-left px-3.5 py-2.5 rounded-2xl border transition-colors cursor-pointer flex items-center justify-between gap-2 ${
+                      p.id === activePersona.id
+                        ? "bg-[#1D1D1F] text-white border-[#1D1D1F]"
+                        : "bg-[#FAFAFC] text-[#1D1D1F] border-black/[0.05] hover:bg-[#F0F0F4]"
+                    }`}
+                  >
+                    <div className="min-w-0">
+                      <div className="text-xs font-semibold truncate">{p.name}</div>
+                      <div className={`text-[10px] truncate ${p.id === activePersona.id ? "text-white/70" : "text-[#6E6E73]"}`}>
+                        {p.stage} • {p.modelTier || p.defaultTier}
+                        {!p.enabled ? " • disabled" : ""}
+                      </div>
+                    </div>
+                    {p.customInstructions && (
+                      <span className="px-2 py-0.5 rounded-full text-[9px] font-semibold bg-[#0071E3] text-white shrink-0">
+                        Custom
+                      </span>
+                    )}
+                  </button>
+                ))}
+              </div>
+
+              <div className="lg:col-span-7 rounded-2xl bg-[#FAFAFC] border border-black/[0.06] p-5 space-y-4">
+                <div className="flex flex-wrap items-center justify-between gap-2">
+                  <div>
+                    <div className="text-sm font-semibold text-[#1D1D1F]">{activePersona.name}</div>
+                    <div className="text-xs text-[#6E6E73]">{activePersona.description}</div>
+                  </div>
+                  <label className="flex items-center gap-2 text-xs font-medium cursor-pointer">
+                    <input
+                      type="checkbox"
+                      checked={activePersona.enabled}
+                      onChange={(e) => updateLocalPersona({ enabled: e.target.checked })}
+                    />
+                    Enabled
+                  </label>
+                </div>
+
+                <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
+                  <div>
+                    <label className="block text-[11px] font-medium text-[#6E6E73] mb-1">
+                      Model Tier (Default: {activePersona.defaultTier})
+                    </label>
+                    <select
+                      value={activePersona.modelTier || ""}
+                      onChange={(e) =>
+                        updateLocalPersona({
+                          modelTier: (e.target.value || null) as PersonaRow["modelTier"],
+                        })
+                      }
+                      className="w-full bg-white border border-[#D2D2D7] rounded-xl px-3 py-2 text-xs"
+                    >
+                      <option value="">Default ({activePersona.defaultTier})</option>
+                      <option value="reasoning">reasoning (Primary)</option>
+                      <option value="coding">coding (Primary)</option>
+                      <option value="fast">fast (Low-Cost)</option>
+                    </select>
+                  </div>
+                  <div>
+                    <label className="block text-[11px] font-medium text-[#6E6E73] mb-1">
+                      Temperature (Default: {activePersona.defaultTemperature})
+                    </label>
+                    <input
+                      type="number"
+                      step="0.05"
+                      min="0"
+                      max="1"
+                      placeholder={String(activePersona.defaultTemperature)}
+                      value={activePersona.temperature ?? ""}
+                      onChange={(e) =>
+                        updateLocalPersona({
+                          temperature: e.target.value === "" ? null : Number(e.target.value),
+                        })
+                      }
+                      className="w-full bg-white border border-[#D2D2D7] rounded-xl px-3 py-2 text-xs"
+                    />
+                  </div>
+                </div>
+
+                <div>
+                  <label className="block text-[11px] font-medium text-[#6E6E73] mb-1">
+                    Custom Persona Instructions (Appended to System Prompt)
+                  </label>
+                  <textarea
+                    rows={4}
+                    value={activePersona.customInstructions}
+                    onChange={(e) => updateLocalPersona({ customInstructions: e.target.value })}
+                    placeholder={`Add team-specific rules for ${activePersona.name}...`}
+                    className="w-full bg-white border border-[#D2D2D7] rounded-xl px-3 py-2 text-xs focus:outline-none focus:border-[#0071E3]"
+                  />
+                </div>
+
+                <button
+                  type="button"
+                  disabled={savingPersona}
+                  onClick={handleSavePersona}
+                  className="px-5 py-2 rounded-full bg-[#1D1D1F] hover:bg-black text-white text-xs font-medium disabled:opacity-50 cursor-pointer"
+                >
+                  {savingPersona ? "Saving Persona…" : `Save ${activePersona.name} Settings`}
+                </button>
+              </div>
+            </div>
+          </section>
+        )}
 
         {/* Tenants & Users */}
         <div className="grid grid-cols-1 lg:grid-cols-2 gap-6">
