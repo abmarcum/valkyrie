@@ -1,0 +1,190 @@
+import { prisma } from "./db";
+import { decryptSecret, encryptSecret, isEncryptedSecret, isMaskedApiKey, maskApiKey } from "./crypto";
+
+export interface ResolvedSettings {
+  selectedProvider: "anthropic" | "google" | "openai";
+  selectedModel: string;
+  anthropicApiKey: string;
+  googleApiKey: string;
+  openaiApiKey: string;
+  githubToken: string;
+  fallbackProviders: string[];
+  defaultRunBudgetUsd: number;
+  sandboxEnabled: boolean;
+  sandboxImage: string;
+  keysEncrypted: boolean;
+}
+
+const VALID_PROVIDERS = new Set(["anthropic", "google", "openai"]);
+
+export function normalizeProvider(provider: string | undefined): "anthropic" | "google" | "openai" {
+  const p = (provider || "anthropic").toLowerCase().trim();
+  if (VALID_PROVIDERS.has(p)) {
+    return p as "anthropic" | "google" | "openai";
+  }
+  return "anthropic";
+}
+
+function safeDecrypt(val: string | null | undefined): string {
+  if (!val) return "";
+  try {
+    return decryptSecret(val);
+  } catch {
+    return "";
+  }
+}
+
+export async function loadSettings(): Promise<ResolvedSettings> {
+  const row = await prisma.systemSetting.findUnique({ where: { id: "global" } }).catch(() => null);
+
+  let fallbackProviders = ["google", "openai", "anthropic"];
+  if (row?.fallbackProviders) {
+    try {
+      const parsed = JSON.parse(row.fallbackProviders);
+      if (Array.isArray(parsed)) {
+        fallbackProviders = parsed.filter((p): p is string => typeof p === "string");
+      }
+    } catch {
+      // Keep default failover chain
+    }
+  }
+
+  const storedEncryptedValues = [
+    row?.anthropicApiKeyEnc,
+    row?.googleApiKeyEnc,
+    row?.openaiApiKeyEnc,
+    row?.githubTokenEnc,
+  ].filter((v): v is string => typeof v === "string" && v.length > 0);
+
+  const keysEncrypted =
+    storedEncryptedValues.length === 0 ||
+    storedEncryptedValues.every((v) => isEncryptedSecret(v));
+
+  return {
+    selectedProvider: normalizeProvider(row?.selectedProvider),
+    selectedModel: row?.selectedModel || "claude-sonnet-4-5-20250929",
+    anthropicApiKey: safeDecrypt(row?.anthropicApiKeyEnc) || process.env.ANTHROPIC_API_KEY || "",
+    googleApiKey: safeDecrypt(row?.googleApiKeyEnc) || process.env.GEMINI_API_KEY || process.env.GOOGLE_API_KEY || "",
+    openaiApiKey: safeDecrypt(row?.openaiApiKeyEnc) || process.env.OPENAI_API_KEY || "",
+    githubToken: safeDecrypt(row?.githubTokenEnc) || process.env.GITHUB_TOKEN || "",
+    fallbackProviders,
+    defaultRunBudgetUsd:
+      typeof row?.defaultRunBudgetUsd === "number" && row.defaultRunBudgetUsd >= 0
+        ? row.defaultRunBudgetUsd
+        : 5.0,
+    sandboxEnabled:
+      typeof row?.sandboxEnabled === "boolean"
+        ? row.sandboxEnabled
+        : process.env.VERCEL_SANDBOX_ENABLED === "true",
+    sandboxImage: row?.sandboxImage || process.env.VERCEL_SANDBOX_IMAGE || "",
+    keysEncrypted,
+  };
+}
+
+export async function saveSettingsUpdate(input: {
+  selectedProvider?: string;
+  selectedModel?: string;
+  anthropicApiKey?: string;
+  googleApiKey?: string;
+  openaiApiKey?: string;
+  githubToken?: string;
+  fallbackProviders?: string[];
+  defaultRunBudgetUsd?: number;
+  sandboxEnabled?: boolean;
+  sandboxImage?: string;
+}): Promise<ResolvedSettings> {
+  const current = await loadSettings();
+  const row = await prisma.systemSetting.findUnique({ where: { id: "global" } }).catch(() => null);
+
+  const resolveKeyEnc = (incoming: string | undefined, existingPlain: string, existingEnc: string): string => {
+    if (incoming === undefined) return existingEnc;
+    const trimmed = incoming.trim();
+    if (!trimmed) return "";
+    if (isMaskedApiKey(trimmed, existingPlain)) return existingEnc;
+    return encryptSecret(trimmed);
+  };
+
+  const nextProvider = input.selectedProvider ? normalizeProvider(input.selectedProvider) : current.selectedProvider;
+  const nextModel = input.selectedModel?.trim() || current.selectedModel;
+  const nextFallbacks = Array.isArray(input.fallbackProviders)
+    ? input.fallbackProviders.filter((p) => VALID_PROVIDERS.has(p))
+    : current.fallbackProviders;
+  const nextBudget =
+    typeof input.defaultRunBudgetUsd === "number" && Number.isFinite(input.defaultRunBudgetUsd) && input.defaultRunBudgetUsd >= 0
+      ? input.defaultRunBudgetUsd
+      : current.defaultRunBudgetUsd;
+
+  await prisma.systemSetting.upsert({
+    where: { id: "global" },
+    update: {
+      selectedProvider: nextProvider,
+      selectedModel: nextModel,
+      anthropicApiKeyEnc: resolveKeyEnc(input.anthropicApiKey, current.anthropicApiKey, row?.anthropicApiKeyEnc || ""),
+      googleApiKeyEnc: resolveKeyEnc(input.googleApiKey, current.googleApiKey, row?.googleApiKeyEnc || ""),
+      openaiApiKeyEnc: resolveKeyEnc(input.openaiApiKey, current.openaiApiKey, row?.openaiApiKeyEnc || ""),
+      githubTokenEnc: resolveKeyEnc(input.githubToken, current.githubToken, row?.githubTokenEnc || ""),
+      fallbackProviders: JSON.stringify(nextFallbacks),
+      defaultRunBudgetUsd: nextBudget,
+      sandboxEnabled: typeof input.sandboxEnabled === "boolean" ? input.sandboxEnabled : current.sandboxEnabled,
+      sandboxImage: typeof input.sandboxImage === "string" ? input.sandboxImage.trim() : current.sandboxImage,
+    },
+    create: {
+      id: "global",
+      selectedProvider: nextProvider,
+      selectedModel: nextModel,
+      anthropicApiKeyEnc: resolveKeyEnc(input.anthropicApiKey, current.anthropicApiKey, ""),
+      googleApiKeyEnc: resolveKeyEnc(input.googleApiKey, current.googleApiKey, ""),
+      openaiApiKeyEnc: resolveKeyEnc(input.openaiApiKey, current.openaiApiKey, ""),
+      githubTokenEnc: resolveKeyEnc(input.githubToken, current.githubToken, ""),
+      fallbackProviders: JSON.stringify(nextFallbacks),
+      defaultRunBudgetUsd: nextBudget,
+      sandboxEnabled: typeof input.sandboxEnabled === "boolean" ? input.sandboxEnabled : current.sandboxEnabled,
+      sandboxImage: typeof input.sandboxImage === "string" ? input.sandboxImage.trim() : current.sandboxImage,
+    },
+  });
+
+  return loadSettings();
+}
+
+export function serializePublicSettings(settings: ResolvedSettings) {
+  return {
+    selectedProvider: settings.selectedProvider,
+    selectedModel: settings.selectedModel,
+    anthropicApiKey: maskApiKey(settings.anthropicApiKey),
+    googleApiKey: maskApiKey(settings.googleApiKey),
+    openaiApiKey: maskApiKey(settings.openaiApiKey),
+    githubToken: maskApiKey(settings.githubToken),
+    hasAnthropicApiKey: Boolean(settings.anthropicApiKey),
+    hasGoogleApiKey: Boolean(settings.googleApiKey),
+    hasOpenaiApiKey: Boolean(settings.openaiApiKey),
+    hasGithubToken: Boolean(settings.githubToken),
+    fallbackProviders: settings.fallbackProviders,
+    defaultRunBudgetUsd: settings.defaultRunBudgetUsd,
+    sandboxEnabled: settings.sandboxEnabled,
+    sandboxImage: settings.sandboxImage,
+    keysEncrypted: settings.keysEncrypted,
+  };
+}
+
+export function calculateLlmCost(
+  provider: string,
+  promptTokens: number,
+  completionTokens: number
+): { inputCost: number; outputCost: number; totalCost: number } {
+  const p = provider.toLowerCase();
+  let inputRate = 3.0;
+  let outputRate = 15.0;
+
+  if (p === "google") {
+    inputRate = 1.25;
+    outputRate = 5.0;
+  } else if (p === "openai") {
+    inputRate = 2.5;
+    outputRate = 10.0;
+  }
+
+  const inputCost = (promptTokens / 1_000_000) * inputRate;
+  const outputCost = (completionTokens / 1_000_000) * outputRate;
+  const totalCost = Number((inputCost + outputCost).toFixed(6));
+  return { inputCost, outputCost, totalCost };
+}
