@@ -93,6 +93,12 @@ export function compactMessageHistory(
   messages: AgentToolTurnMessage[],
   maxTotalChars: number = MAX_HISTORY_CHARS
 ): void {
+  // Never mutate earlier turns when preserved signed thinking blocks exist
+  // (Anthropic & Gemini thinking signatures require append-only history).
+  if (messages.some((m) => (m.rawAnthropicContent && m.rawAnthropicContent.length > 0) || (m.rawGeminiParts && m.rawGeminiParts.length > 0))) {
+    return;
+  }
+
   const estimateSize = () =>
     messages.reduce((sum, m) => {
       let len = m.text?.length || 0;
@@ -277,7 +283,7 @@ export async function runDbAgentLoop(params: {
         messages,
         tools: DB_WORKSPACE_TOOLS,
         temperature,
-        maxTokens: 8192,
+        maxTokens: 16384,
       });
 
       if (response.inputTokens > 0 || response.outputTokens > 0) {
@@ -288,6 +294,8 @@ export async function runDbAgentLoop(params: {
         role: "assistant",
         text: response.text,
         toolCalls: response.toolCalls,
+        rawAnthropicContent: response.rawAnthropicContent,
+        rawGeminiParts: response.rawGeminiParts,
       });
 
       if (!response.toolCalls || response.toolCalls.length === 0) {

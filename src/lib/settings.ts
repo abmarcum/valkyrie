@@ -1,5 +1,6 @@
 import { prisma } from "./db";
 import { decryptSecret, encryptSecret, isEncryptedSecret, isMaskedApiKey, maskApiKey } from "./crypto";
+import { normalizeModelId } from "./codegen/llm";
 
 export interface ResolvedSettings {
   selectedProvider: "anthropic" | "google" | "openai";
@@ -77,9 +78,10 @@ export async function loadSettings(bypassCache: boolean = false): Promise<Resolv
     storedEncryptedValues.length === 0 ||
     storedEncryptedValues.every((v) => isEncryptedSecret(v));
 
+  const resolvedProvider = normalizeProvider(row?.selectedProvider);
   const resolved: ResolvedSettings = {
-    selectedProvider: normalizeProvider(row?.selectedProvider),
-    selectedModel: row?.selectedModel || "claude-sonnet-4-5-20250929",
+    selectedProvider: resolvedProvider,
+    selectedModel: normalizeModelId(resolvedProvider, row?.selectedModel),
     anthropicApiKey: safeDecrypt(row?.anthropicApiKeyEnc) || process.env.ANTHROPIC_API_KEY || "",
     googleApiKey: safeDecrypt(row?.googleApiKeyEnc) || process.env.GEMINI_API_KEY || process.env.GOOGLE_API_KEY || "",
     openaiApiKey: safeDecrypt(row?.openaiApiKeyEnc) || process.env.OPENAI_API_KEY || "",
@@ -230,8 +232,8 @@ export function calculateLlmCost(
   completionTokens: number
 ): { inputCost: number; outputCost: number; totalCost: number } {
   const p = provider.toLowerCase();
-  let inputRate = 3.0;
-  let outputRate = 15.0;
+  let inputRate = 2.0;
+  let outputRate = 10.0;
 
   if (p === "google") {
     inputRate = 1.25;

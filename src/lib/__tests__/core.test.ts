@@ -29,7 +29,7 @@ import {
   buildVerificationScorecard,
   checkBudgetGuard,
 } from "../codegen/security-scan";
-import { resolveFailoverChain, selectModelForTier } from "../codegen/llm";
+import { normalizeModelId, resolveFailoverChain, selectModelForTier } from "../codegen/llm";
 import { extractGithubRepoPath } from "../delivery/github-api";
 import {
   buildPersonaSystemPrompt,
@@ -202,11 +202,13 @@ describe("Diff, ZIP, OWASP Scanner & Budget Guards", () => {
 });
 
 describe("LLM Failover, GitHub Path Parser & Enterprise Architecture Formatter", () => {
-  it("builds failover chain and routes fast tier models", () => {
-    expect(selectModelForTier("anthropic", "claude-sonnet-4-5-20250929", "fast")).toBe("claude-3-5-haiku-20241022");
+  it("builds failover chain, routes fast tier models, and upgrades retired model IDs", () => {
+    expect(selectModelForTier("anthropic", "claude-sonnet-5-6", "fast")).toBe("claude-haiku-5-5");
+    expect(normalizeModelId("anthropic", "claude-sonnet-4-5-20250929")).toBe("claude-sonnet-5-6");
+    expect(normalizeModelId("anthropic", "claude-3-5-haiku-20241022")).toBe("claude-haiku-5-5");
     const chain = resolveFailoverChain({
       provider: "anthropic",
-      model: "claude-sonnet-4-5-20250929",
+      model: "claude-sonnet-5-6",
       anthropicApiKey: "sk-ant-test",
       googleApiKey: "AIza-test",
       fallbackProviders: ["google", "openai"],

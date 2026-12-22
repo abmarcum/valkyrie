@@ -46,9 +46,9 @@ export default function BenchmarksPage() {
     "Build a multi-tenant invoicing REST API with JWT RBAC, Zod validation, idempotency keys, PostgreSQL repository, and Vitest unit tests."
   );
   const [providerA, setProviderA] = useState<"anthropic" | "google" | "openai">("anthropic");
-  const [modelA, setModelA] = useState("claude-sonnet-4-5-20250929");
+  const [modelA, setModelA] = useState("claude-sonnet-5-6");
   const [providerB, setProviderB] = useState<"anthropic" | "google" | "openai">("google");
-  const [modelB, setModelB] = useState("gemini-2.5-pro");
+  const [modelB, setModelB] = useState("gemini-4-neon");
   const [budgetUsd, setBudgetUsd] = useState("3.00");
   const [submitting, setSubmitting] = useState(false);
 
@@ -193,7 +193,7 @@ export default function BenchmarksPage() {
                   onChange={(e) => {
                     const p = e.target.value as "anthropic" | "google" | "openai";
                     setProviderA(p);
-                    setModelA(p === "anthropic" ? "claude-sonnet-4-5-20250929" : p === "google" ? "gemini-2.5-pro" : "gpt-4o");
+                    setModelA(p === "anthropic" ? "claude-sonnet-5-6" : p === "google" ? "gemini-4-neon" : "gpt-6.2-sol");
                   }}
                   className="bg-white border border-[#D2D2D7] rounded-xl px-3 py-2 text-xs"
                 >
@@ -220,7 +220,7 @@ export default function BenchmarksPage() {
                   onChange={(e) => {
                     const p = e.target.value as "anthropic" | "google" | "openai";
                     setProviderB(p);
-                    setModelB(p === "anthropic" ? "claude-sonnet-4-5-20250929" : p === "google" ? "gemini-2.5-pro" : "gpt-4o");
+                    setModelB(p === "anthropic" ? "claude-sonnet-5-6" : p === "google" ? "gemini-4-neon" : "gpt-6.2-sol");
                   }}
                   className="bg-white border border-[#D2D2D7] rounded-xl px-3 py-2 text-xs"
                 >

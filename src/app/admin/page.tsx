@@ -84,7 +84,7 @@ export default function AdminPage() {
 
   // Vault settings state
   const [selectedProvider, setSelectedProvider] = useState("anthropic");
-  const [selectedModel, setSelectedModel] = useState("claude-sonnet-4-5-20250929");
+  const [selectedModel, setSelectedModel] = useState("claude-sonnet-5-6");
   const [anthropicApiKey, setAnthropicApiKey] = useState("");
   const [googleApiKey, setGoogleApiKey] = useState("");
   const [openaiApiKey, setOpenaiApiKey] = useState("");
@@ -140,7 +140,7 @@ export default function AdminPage() {
     if (settingsRes.ok) {
       const s = await settingsRes.json();
       setSelectedProvider(s.selectedProvider || "anthropic");
-      setSelectedModel(s.selectedModel || "claude-sonnet-4-5-20250929");
+      setSelectedModel(s.selectedModel || "claude-sonnet-5-6");
       setAnthropicApiKey(s.anthropicApiKey || "");
       setGoogleApiKey(s.googleApiKey || "");
       setOpenaiApiKey(s.openaiApiKey || "");
@@ -425,9 +425,9 @@ export default function AdminPage() {
                 onChange={(e) => {
                   const p = e.target.value;
                   setSelectedProvider(p);
-                  if (p === "anthropic") setSelectedModel("claude-sonnet-4-5-20250929");
-                  else if (p === "google") setSelectedModel("gemini-2.5-pro");
-                  else setSelectedModel("gpt-4o");
+                  if (p === "anthropic") setSelectedModel("claude-sonnet-5-6");
+                  else if (p === "google") setSelectedModel("gemini-4-neon");
+                  else setSelectedModel("gpt-6.2-sol");
                 }}
                 className="w-full bg-white border border-[#D2D2D7] rounded-xl px-3.5 py-2.5 text-sm"
               >
@@ -440,10 +440,37 @@ export default function AdminPage() {
               <label className="block text-xs font-medium text-[#6E6E73] mb-1">Primary Model</label>
               <input
                 type="text"
+                list="valkyrie-model-presets"
                 value={selectedModel}
                 onChange={(e) => setSelectedModel(e.target.value)}
                 className="w-full bg-white border border-[#D2D2D7] rounded-xl px-3.5 py-2.5 text-sm font-mono"
               />
+              <datalist id="valkyrie-model-presets">
+                {selectedProvider === "anthropic" && (
+                  <>
+                    <option value="claude-sonnet-5-6" />
+                    <option value="claude-opus-5-6" />
+                    <option value="claude-haiku-5-5" />
+                    <option value="claude-fable-5-2" />
+                  </>
+                )}
+                {selectedProvider === "google" && (
+                  <>
+                    <option value="gemini-4-neon" />
+                    <option value="gemini-4-carbon" />
+                    <option value="gemini-helium" />
+                    <option value="gemini-3.8-flash" />
+                  </>
+                )}
+                {selectedProvider === "openai" && (
+                  <>
+                    <option value="gpt-6.2-sol" />
+                    <option value="gpt-6.3-astra" />
+                    <option value="gpt-6.1-terra" />
+                    <option value="gpt-6-luna" />
+                  </>
+                )}
+              </datalist>
             </div>
             <div>
               <label className="block text-xs font-medium text-[#6E6E73] mb-1">

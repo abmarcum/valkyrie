@@ -83,7 +83,7 @@ model KnowledgeDoc {
 model SystemSetting {
   id                   String   @id @default("global")
   selectedProvider     String   @default("anthropic") // anthropic, google, openai
-  selectedModel        String   @default("claude-sonnet-4-5-20250929")
+  selectedModel        String   @default("claude-sonnet-5-6")
   anthropicApiKeyEnc   String   @default("")
   googleApiKeyEnc      String   @default("")
   openaiApiKeyEnc      String   @default("")

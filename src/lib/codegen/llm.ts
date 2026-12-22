@@ -27,6 +27,10 @@ export interface AgentToolTurnMessage {
   role: "user" | "assistant" | "tool";
   text?: string;
   toolCalls?: ToolCallRequest[];
+  /** Preserved verbatim Anthropic content blocks (including signed thinking blocks) for append-only tool turns. */
+  rawAnthropicContent?: Array<Record<string, unknown>>;
+  /** Preserved verbatim Gemini parts (including thought signatures) for multi-turn tool calls. */
+  rawGeminiParts?: Array<Record<string, unknown>>;
   toolResults?: Array<{
     toolCallId: string;
     name: string;
@@ -38,6 +42,8 @@ export interface AgentToolTurnMessage {
 export interface LlmResponse {
   text: string;
   toolCalls: ToolCallRequest[];
+  rawAnthropicContent?: Array<Record<string, unknown>>;
+  rawGeminiParts?: Array<Record<string, unknown>>;
   inputTokens: number;
   outputTokens: number;
   cacheReadTokens?: number;
@@ -47,11 +53,67 @@ export interface LlmResponse {
   stopReason?: string;
 }
 
-const DEFAULT_FALLBACK_MODELS: Record<string, string> = {
-  anthropic: "claude-sonnet-4-5-20250929",
-  google: "gemini-2.5-flash",
-  openai: "gpt-4o",
+export const DEFAULT_MODELS: Record<"anthropic" | "google" | "openai", string> = {
+  anthropic: "claude-sonnet-5-6",
+  google: "gemini-4-neon",
+  openai: "gpt-6.2-sol",
 };
+
+export const FAST_TIER_MODELS: Record<"anthropic" | "google" | "openai", string> = {
+  anthropic: "claude-haiku-5-5",
+  google: "gemini-3.8-flash",
+  openai: "gpt-6-luna",
+};
+
+export const RECOMMENDED_MODELS: Record<"anthropic" | "google" | "openai", string[]> = {
+  anthropic: ["claude-sonnet-5-6", "claude-opus-5-6", "claude-haiku-5-5", "claude-fable-5-2"],
+  google: ["gemini-4-neon", "gemini-4-carbon", "gemini-helium", "gemini-3.8-flash"],
+  openai: ["gpt-6.2-sol", "gpt-6.3-astra", "gpt-6.1-terra", "gpt-6-luna"],
+};
+
+const DEFAULT_FALLBACK_MODELS: Record<string, string> = {
+  anthropic: DEFAULT_MODELS.anthropic,
+  google: DEFAULT_MODELS.google,
+  openai: DEFAULT_MODELS.openai,
+};
+
+/**
+ * Automatically upgrades known retired/sunset model IDs stored in older DB rows
+ * or presets so active workflows never fail with a 404 model_not_found error.
+ */
+export function normalizeModelId(provider: string, model: string | null | undefined): string {
+  const p = provider.toLowerCase().trim() as "anthropic" | "google" | "openai";
+  const raw = (model || "").trim();
+  if (!raw) return DEFAULT_MODELS[p] || DEFAULT_MODELS.anthropic;
+
+  if (p === "anthropic") {
+    const lower = raw.toLowerCase();
+    if (
+      lower === "claude-sonnet-4-5-20250929" ||
+      lower === "claude-sonnet-4-5" ||
+      lower.startsWith("claude-sonnet-4-2025") ||
+      lower === "claude-sonnet-4" ||
+      lower.startsWith("claude-3-7-sonnet") ||
+      lower.startsWith("claude-3-5-sonnet") ||
+      lower.startsWith("claude-3-sonnet")
+    ) {
+      return DEFAULT_MODELS.anthropic;
+    }
+    if (lower.startsWith("claude-3-5-haiku") || lower.startsWith("claude-3-haiku")) {
+      return FAST_TIER_MODELS.anthropic;
+    }
+    if (
+      lower.startsWith("claude-3-opus") ||
+      lower.startsWith("claude-opus-4-2025") ||
+      lower === "claude-opus-4" ||
+      lower.startsWith("claude-opus-4-1")
+    ) {
+      return "claude-opus-5-6";
+    }
+  }
+
+  return raw;
+}
 
 const DEFAULT_TIMEOUT_MS = 180_000;
 const RETRYABLE_HTTP_STATUSES = new Set([429, 500, 502, 503, 529]);
@@ -61,14 +123,15 @@ export function selectModelForTier(
   primaryModel: string,
   tier: ModelTier = "coding"
 ): string {
+  const normalized = normalizeModelId(provider, primaryModel);
   if (tier !== "fast" || process.env.ENABLE_MODEL_ROUTING === "false") {
-    return primaryModel;
+    return normalized;
   }
   const p = provider.toLowerCase();
-  if (p === "anthropic") return "claude-3-5-haiku-20241022";
-  if (p === "openai") return "gpt-4o-mini";
-  if (p === "google") return "gemini-2.5-flash";
-  return primaryModel;
+  if (p === "anthropic") return FAST_TIER_MODELS.anthropic;
+  if (p === "openai") return FAST_TIER_MODELS.openai;
+  if (p === "google") return FAST_TIER_MODELS.google;
+  return normalized;
 }
 
 export function resolveFailoverChain(
@@ -207,11 +270,11 @@ async function callSingleProvider(params: {
     messages,
     tools,
     temperature = 0.2,
-    maxTokens = 8192,
+    maxTokens = 16384,
   } = params;
 
   const provider = config.provider;
-  const activeModel = config.model;
+  const activeModel = normalizeModelId(provider, config.model);
 
   if (provider === "anthropic") {
     const apiKey = config.anthropicApiKey || process.env.ANTHROPIC_API_KEY || "";
@@ -231,15 +294,23 @@ async function callSingleProvider(params: {
       if (msg.role === "user") {
         anthropicMessages.push({ role: "user", content: msg.text || "" });
       } else if (msg.role === "assistant") {
-        const blocks: Array<Record<string, unknown>> = [];
-        if (msg.text && msg.text.trim()) blocks.push({ type: "text", text: msg.text });
-        for (const tc of msg.toolCalls || []) {
-          blocks.push({ type: "tool_use", id: tc.id, name: tc.name, input: tc.input });
+        if (msg.rawAnthropicContent && msg.rawAnthropicContent.length > 0) {
+          // Echo assistant blocks verbatim to preserve signed adaptive thinking blocks.
+          anthropicMessages.push({
+            role: "assistant",
+            content: msg.rawAnthropicContent,
+          });
+        } else {
+          const blocks: Array<Record<string, unknown>> = [];
+          if (msg.text && msg.text.trim()) blocks.push({ type: "text", text: msg.text });
+          for (const tc of msg.toolCalls || []) {
+            blocks.push({ type: "tool_use", id: tc.id, name: tc.name, input: tc.input });
+          }
+          anthropicMessages.push({
+            role: "assistant",
+            content: blocks.length > 0 ? blocks : [{ type: "text", text: "" }],
+          });
         }
-        anthropicMessages.push({
-          role: "assistant",
-          content: blocks.length > 0 ? blocks : [{ type: "text", text: "" }],
-        });
       } else if (msg.role === "tool" && msg.toolResults && msg.toolResults.length > 0) {
         anthropicMessages.push({
           role: "user",
@@ -253,10 +324,11 @@ async function callSingleProvider(params: {
       }
     }
 
+    // Anthropic API 2026-10-21 removes temperature/top_p/top_k globally (sending them returns 400).
+    // Claude 5.x adaptive thinking shares max_tokens with output, so ensure >= 16384 headroom.
     const body: Record<string, unknown> = {
       model: activeModel,
-      max_tokens: maxTokens,
-      temperature,
+      max_tokens: Math.max(maxTokens, 16384),
       system: systemBlocks,
       messages: anthropicMessages,
     };
@@ -273,7 +345,7 @@ async function callSingleProvider(params: {
       headers: {
         "Content-Type": "application/json",
         "x-api-key": apiKey,
-        "anthropic-version": "2023-06-01",
+        "anthropic-version": "2026-10-21",
       },
       signal: AbortSignal.timeout(DEFAULT_TIMEOUT_MS),
       body: JSON.stringify(body),
@@ -285,7 +357,7 @@ async function callSingleProvider(params: {
     }
 
     const data = (await response.json()) as {
-      content?: Array<{ type: string; text?: string; id?: string; name?: string; input?: Record<string, unknown> }>;
+      content?: Array<Record<string, unknown>>;
       usage?: {
         input_tokens?: number;
         output_tokens?: number;
@@ -301,16 +373,17 @@ async function callSingleProvider(params: {
       .map((b) => b.text as string)
       .join("\n");
     const toolCalls: ToolCallRequest[] = blocks
-      .filter((b) => b.type === "tool_use" && b.name)
+      .filter((b) => b.type === "tool_use" && typeof b.name === "string" && b.name.length > 0)
       .map((b) => ({
         id: String(b.id || `tc_${crypto.randomUUID()}`),
         name: String(b.name),
-        input: b.input && typeof b.input === "object" ? b.input : {},
+        input: b.input && typeof b.input === "object" ? (b.input as Record<string, unknown>) : {},
       }));
 
     return {
       text,
       toolCalls,
+      rawAnthropicContent: blocks,
       inputTokens: data.usage?.input_tokens || 0,
       outputTokens: data.usage?.output_tokens || 0,
       cacheReadTokens: data.usage?.cache_read_input_tokens || 0,
@@ -325,11 +398,16 @@ async function callSingleProvider(params: {
     const apiKey = config.openaiApiKey || process.env.OPENAI_API_KEY || "";
     if (!apiKey) throw new Error("OpenAI API key is not configured.");
 
-    const isReasoning = activeModel.startsWith("o1") || activeModel.startsWith("o3");
+    const isModernReasoning =
+      activeModel.startsWith("o1") ||
+      activeModel.startsWith("o3") ||
+      activeModel.startsWith("o4") ||
+      activeModel.startsWith("gpt-5") ||
+      activeModel.startsWith("gpt-6");
     const fullSystem = cacheablePrefix ? `${systemPrompt}\n\n${cacheablePrefix}` : systemPrompt;
 
     const openaiMessages: Array<Record<string, unknown>> = [
-      { role: isReasoning ? "developer" : "system", content: fullSystem },
+      { role: isModernReasoning ? "developer" : "system", content: fullSystem },
     ];
     for (const msg of messages) {
       if (msg.role === "user") {
@@ -362,8 +440,8 @@ async function callSingleProvider(params: {
       }));
       body.tool_choice = "auto";
     }
-    if (isReasoning) {
-      body.max_completion_tokens = maxTokens;
+    if (isModernReasoning) {
+      body.max_completion_tokens = Math.max(maxTokens, 16384);
     } else {
       body.temperature = temperature;
       body.max_tokens = maxTokens;
@@ -443,12 +521,16 @@ async function callSingleProvider(params: {
     if (msg.role === "user") {
       contents.push({ role: "user", parts: [{ text: msg.text || "" }] });
     } else if (msg.role === "assistant") {
-      const parts: Array<Record<string, unknown>> = [];
-      if (msg.text && msg.text.trim()) parts.push({ text: msg.text });
-      for (const tc of msg.toolCalls || []) {
-        parts.push({ functionCall: { name: tc.name, args: tc.input } });
+      if (msg.rawGeminiParts && msg.rawGeminiParts.length > 0) {
+        contents.push({ role: "model", parts: msg.rawGeminiParts });
+      } else {
+        const parts: Array<Record<string, unknown>> = [];
+        if (msg.text && msg.text.trim()) parts.push({ text: msg.text });
+        for (const tc of msg.toolCalls || []) {
+          parts.push({ functionCall: { name: tc.name, args: tc.input } });
+        }
+        contents.push({ role: "model", parts });
       }
-      contents.push({ role: "model", parts });
     } else if (msg.role === "tool" && msg.toolResults) {
       contents.push({
         role: "user",
@@ -502,7 +584,7 @@ async function callSingleProvider(params: {
     candidates?: Array<{
       finishReason?: string;
       content?: {
-        parts?: Array<{ thought?: boolean; text?: string; functionCall?: { name?: string; args?: Record<string, unknown> } }>;
+        parts?: Array<Record<string, unknown>>;
       };
     }>;
     usageMetadata?: {
@@ -518,16 +600,23 @@ async function callSingleProvider(params: {
     .map((p) => p.text as string)
     .join("\n");
   const toolCalls: ToolCallRequest[] = parts
-    .filter((p) => Boolean(p.functionCall?.name))
-    .map((p, idx) => ({
-      id: `gemini_tc_${Date.now()}_${idx}`,
-      name: String(p.functionCall?.name),
-      input: p.functionCall?.args && typeof p.functionCall.args === "object" ? p.functionCall.args : {},
-    }));
+    .filter((p) => {
+      const fc = p.functionCall as { name?: string } | undefined;
+      return Boolean(fc?.name);
+    })
+    .map((p, idx) => {
+      const fc = p.functionCall as { name?: string; args?: Record<string, unknown> };
+      return {
+        id: `gemini_tc_${Date.now()}_${idx}`,
+        name: String(fc.name),
+        input: fc.args && typeof fc.args === "object" ? fc.args : {},
+      };
+    });
 
   return {
     text,
     toolCalls,
+    rawGeminiParts: parts,
     inputTokens: data.usageMetadata?.promptTokenCount || 0,
     outputTokens: data.usageMetadata?.candidatesTokenCount || 0,
     cacheReadTokens: data.usageMetadata?.cachedContentTokenCount || 0,

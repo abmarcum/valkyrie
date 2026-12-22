@@ -247,12 +247,12 @@ export async function ensureBootstrapData(): Promise<void> {
                 ? "openai"
                 : "anthropic",
           selectedModel: process.env.ANTHROPIC_API_KEY
-            ? "claude-sonnet-4-5-20250929"
+            ? "claude-sonnet-5-6"
             : process.env.GEMINI_API_KEY
-              ? "gemini-2.5-pro"
+              ? "gemini-4-neon"
               : process.env.OPENAI_API_KEY
-                ? "gpt-4o"
-                : "claude-sonnet-4-5-20250929",
+                ? "gpt-6.2-sol"
+                : "claude-sonnet-5-6",
           defaultRunBudgetUsd: 5.0,
           sandboxEnabled: process.env.VERCEL_SANDBOX_ENABLED === "true",
           sandboxImage: process.env.VERCEL_SANDBOX_IMAGE || "",
