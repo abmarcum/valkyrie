@@ -185,7 +185,7 @@ export function buildVerificationScorecard(
   const buildStatus = override?.buildStatus || "pending";
   const testStatus = override?.testStatus || "pending";
 
-  let overallStatus: VerificationScorecard["overallStatus"] = "pending";
+  let overallStatus: VerificationScorecard["overallStatus"];
   if (securityStatus === "fail" || buildStatus === "fail" || testStatus === "fail" || quality.status === "fail") {
     overallStatus = "fail";
   } else if (securityStatus === "warn" || quality.status === "warn") {

@@ -63,10 +63,14 @@ export async function GET(request: Request) {
     } | null = null;
     try {
       if (p.agentRun?.costJson) cost = JSON.parse(p.agentRun.costJson);
-    } catch {}
+    } catch {
+      // ignore malformed cost JSON
+    }
     try {
       if (p.agentRun?.verificationJson) verification = JSON.parse(p.agentRun.verificationJson);
-    } catch {}
+    } catch {
+      // ignore malformed verification JSON
+    }
 
     return {
       projectId: p.id,
@@ -149,7 +153,9 @@ export async function POST(request: Request) {
     for (const r of tenantRuns) {
       try {
         monthlySpend += Number(JSON.parse(r.costJson).costUSD) || 0;
-      } catch {}
+      } catch {
+        // ignore malformed cost JSON
+      }
     }
     if (monthlySpend >= tenant.monthlyBudgetUsd) {
       return NextResponse.json(

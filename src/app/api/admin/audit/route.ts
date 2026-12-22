@@ -13,7 +13,7 @@ export async function GET(request: Request) {
 
   return NextResponse.json(
     logs.map((l) => {
-      let metadata: Record<string, unknown> = {};
+      let metadata: Record<string, unknown>;
       try {
         metadata = JSON.parse(l.metadataJson || "{}");
       } catch {

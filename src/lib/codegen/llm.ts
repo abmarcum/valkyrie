@@ -521,7 +521,7 @@ async function callSingleProvider(params: {
     const message = choice?.message || {};
     const toolCalls: ToolCallRequest[] = Array.isArray(message.tool_calls)
       ? message.tool_calls.map((tc) => {
-          let parsedArgs: Record<string, unknown> = {};
+          let parsedArgs: Record<string, unknown>;
           try {
             parsedArgs =
               typeof tc.function?.arguments === "string"
