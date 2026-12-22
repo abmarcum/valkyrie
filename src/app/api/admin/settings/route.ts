@@ -7,6 +7,8 @@ import { recordAuditLog } from "@/lib/audit";
 const updateSchema = z.object({
   selectedProvider: z.enum(["anthropic", "google", "openai"]).optional(),
   selectedModel: z.string().trim().min(1).max(120).optional(),
+  reasoningModel: z.string().trim().max(120).optional(),
+  fastModel: z.string().trim().max(120).optional(),
   anthropicApiKey: z.string().max(400).optional(),
   googleApiKey: z.string().max(400).optional(),
   openaiApiKey: z.string().max(400).optional(),

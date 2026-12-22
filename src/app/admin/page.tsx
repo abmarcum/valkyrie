@@ -41,6 +41,7 @@ interface PersonaRow {
   customInstructions: string;
   temperature: number | null;
   modelTier: "reasoning" | "coding" | "fast" | null;
+  modelOverride: string;
   enabled: boolean;
 }
 
@@ -84,7 +85,9 @@ export default function AdminPage() {
 
   // Vault settings state
   const [selectedProvider, setSelectedProvider] = useState("anthropic");
-  const [selectedModel, setSelectedModel] = useState("claude-sonnet-4-5-20250929");
+  const [selectedModel, setSelectedModel] = useState("claude-sonnet-5-6");
+  const [reasoningModel, setReasoningModel] = useState("");
+  const [fastModel, setFastModel] = useState("");
   const [anthropicApiKey, setAnthropicApiKey] = useState("");
   const [googleApiKey, setGoogleApiKey] = useState("");
   const [openaiApiKey, setOpenaiApiKey] = useState("");
@@ -140,7 +143,9 @@ export default function AdminPage() {
     if (settingsRes.ok) {
       const s = await settingsRes.json();
       setSelectedProvider(s.selectedProvider || "anthropic");
-      setSelectedModel(s.selectedModel || "claude-sonnet-4-5-20250929");
+      setSelectedModel(s.selectedModel || "claude-sonnet-5-6");
+      setReasoningModel(s.reasoningModel || "");
+      setFastModel(s.fastModel || "");
       setAnthropicApiKey(s.anthropicApiKey || "");
       setGoogleApiKey(s.googleApiKey || "");
       setOpenaiApiKey(s.openaiApiKey || "");
@@ -190,6 +195,8 @@ export default function AdminPage() {
         body: JSON.stringify({
           selectedProvider,
           selectedModel,
+          reasoningModel,
+          fastModel,
           anthropicApiKey,
           googleApiKey,
           openaiApiKey,
@@ -351,6 +358,7 @@ export default function AdminPage() {
           customInstructions: activePersona.customInstructions,
           temperature: activePersona.temperature,
           modelTier: activePersona.modelTier,
+          modelOverride: activePersona.modelOverride || "",
           enabled: activePersona.enabled,
         }),
       });
@@ -417,7 +425,7 @@ export default function AdminPage() {
             </span>
           </div>
 
-          <div className="grid grid-cols-1 sm:grid-cols-3 gap-4">
+          <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-4 gap-4">
             <div>
               <label className="block text-xs font-medium text-[#6E6E73] mb-1">Primary Provider</label>
               <select
@@ -425,9 +433,11 @@ export default function AdminPage() {
                 onChange={(e) => {
                   const p = e.target.value;
                   setSelectedProvider(p);
-                  if (p === "anthropic") setSelectedModel("claude-sonnet-4-5-20250929");
-                  else if (p === "google") setSelectedModel("gemini-2.5-pro");
-                  else setSelectedModel("gpt-4o");
+                  if (p === "anthropic") setSelectedModel("claude-sonnet-5-6");
+                  else if (p === "google") setSelectedModel("gemini-4-neon");
+                  else setSelectedModel("gpt-6.2-sol");
+                  setReasoningModel("");
+                  setFastModel("");
                 }}
                 className="w-full bg-white border border-[#D2D2D7] rounded-xl px-3.5 py-2.5 text-sm"
               >
@@ -437,14 +447,84 @@ export default function AdminPage() {
               </select>
             </div>
             <div>
-              <label className="block text-xs font-medium text-[#6E6E73] mb-1">Primary Model</label>
+              <label className="block text-xs font-medium text-[#6E6E73] mb-1">
+                Coding Tier (Primary)
+              </label>
               <input
                 type="text"
+                list="valkyrie-model-presets"
                 value={selectedModel}
                 onChange={(e) => setSelectedModel(e.target.value)}
                 className="w-full bg-white border border-[#D2D2D7] rounded-xl px-3.5 py-2.5 text-sm font-mono"
               />
+              <datalist id="valkyrie-model-presets">
+                {selectedProvider === "anthropic" && (
+                  <>
+                    <option value="claude-sonnet-5-6" />
+                    <option value="claude-opus-5-6" />
+                    <option value="claude-haiku-5-5" />
+                    <option value="claude-fable-5-2" />
+                  </>
+                )}
+                {selectedProvider === "google" && (
+                  <>
+                    <option value="gemini-4-neon" />
+                    <option value="gemini-4-carbon" />
+                    <option value="gemini-helium" />
+                    <option value="gemini-3.8-flash" />
+                  </>
+                )}
+                {selectedProvider === "openai" && (
+                  <>
+                    <option value="gpt-6.2-sol" />
+                    <option value="gpt-6.3-astra" />
+                    <option value="gpt-6.1-terra" />
+                    <option value="gpt-6-luna" />
+                  </>
+                )}
+              </datalist>
             </div>
+            <div>
+              <label className="block text-xs font-medium text-[#6E6E73] mb-1">
+                Reasoning Tier (Architects / Review)
+              </label>
+              <input
+                type="text"
+                list="valkyrie-model-presets"
+                value={reasoningModel}
+                onChange={(e) => setReasoningModel(e.target.value)}
+                placeholder={
+                  selectedProvider === "anthropic"
+                    ? "Auto: claude-opus-5-6"
+                    : selectedProvider === "google"
+                      ? "Auto: gemini-4-carbon"
+                      : "Auto: gpt-6.3-astra"
+                }
+                className="w-full bg-white border border-[#D2D2D7] rounded-xl px-3.5 py-2.5 text-sm font-mono"
+              />
+            </div>
+            <div>
+              <label className="block text-xs font-medium text-[#6E6E73] mb-1">
+                Fast Tier (Docs / IaC / Audits)
+              </label>
+              <input
+                type="text"
+                list="valkyrie-model-presets"
+                value={fastModel}
+                onChange={(e) => setFastModel(e.target.value)}
+                placeholder={
+                  selectedProvider === "anthropic"
+                    ? "Auto: claude-haiku-5-5"
+                    : selectedProvider === "google"
+                      ? "Auto: gemini-3.8-flash"
+                      : "Auto: gpt-6-luna"
+                }
+                className="w-full bg-white border border-[#D2D2D7] rounded-xl px-3.5 py-2.5 text-sm font-mono"
+              />
+            </div>
+          </div>
+
+          <div className="grid grid-cols-1 sm:grid-cols-3 gap-4">
             <div>
               <label className="block text-xs font-medium text-[#6E6E73] mb-1">
                 Default Run Budget Cap (USD)
@@ -627,11 +707,11 @@ export default function AdminPage() {
                     <div className="min-w-0">
                       <div className="text-xs font-semibold truncate">{p.name}</div>
                       <div className={`text-[10px] truncate ${p.id === activePersona.id ? "text-white/70" : "text-[#6E6E73]"}`}>
-                        {p.stage} • {p.modelTier || p.defaultTier}
+                        {p.stage} • {p.modelOverride || p.modelTier || p.defaultTier}
                         {!p.enabled ? " • disabled" : ""}
                       </div>
                     </div>
-                    {p.customInstructions && (
+                    {(p.customInstructions || p.modelOverride) && (
                       <span className="px-2 py-0.5 rounded-full text-[9px] font-semibold bg-[#0071E3] text-white shrink-0">
                         Custom
                       </span>
@@ -656,7 +736,7 @@ export default function AdminPage() {
                   </label>
                 </div>
 
-                <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
+                <div className="grid grid-cols-1 sm:grid-cols-3 gap-3">
                   <div>
                     <label className="block text-[11px] font-medium text-[#6E6E73] mb-1">
                       Model Tier (Default: {activePersona.defaultTier})
@@ -671,10 +751,23 @@ export default function AdminPage() {
                       className="w-full bg-white border border-[#D2D2D7] rounded-xl px-3 py-2 text-xs"
                     >
                       <option value="">Default ({activePersona.defaultTier})</option>
-                      <option value="reasoning">reasoning (Primary)</option>
-                      <option value="coding">coding (Primary)</option>
-                      <option value="fast">fast (Low-Cost)</option>
+                      <option value="reasoning">reasoning (Opus / Carbon / Astra)</option>
+                      <option value="coding">coding (Sonnet / Neon / Sol)</option>
+                      <option value="fast">fast (Haiku / Flash / Luna)</option>
                     </select>
+                  </div>
+                  <div>
+                    <label className="block text-[11px] font-medium text-[#6E6E73] mb-1">
+                      Exact Model Override (Optional)
+                    </label>
+                    <input
+                      type="text"
+                      list="valkyrie-model-presets"
+                      placeholder="Inherit tier model"
+                      value={activePersona.modelOverride || ""}
+                      onChange={(e) => updateLocalPersona({ modelOverride: e.target.value })}
+                      className="w-full bg-white border border-[#D2D2D7] rounded-xl px-3 py-2 text-xs font-mono"
+                    />
                   </div>
                   <div>
                     <label className="block text-[11px] font-medium text-[#6E6E73] mb-1">

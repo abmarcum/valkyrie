@@ -29,7 +29,8 @@ import {
   buildVerificationScorecard,
   checkBudgetGuard,
 } from "../codegen/security-scan";
-import { resolveFailoverChain, selectModelForTier } from "../codegen/llm";
+import { normalizeModelId, resolveFailoverChain, selectModelForTier } from "../codegen/llm";
+import { calculateLlmCost } from "../settings";
 import { extractGithubRepoPath } from "../delivery/github-api";
 import {
   buildPersonaSystemPrompt,
@@ -202,11 +203,31 @@ describe("Diff, ZIP, OWASP Scanner & Budget Guards", () => {
 });
 
 describe("LLM Failover, GitHub Path Parser & Enterprise Architecture Formatter", () => {
-  it("builds failover chain and routes fast tier models", () => {
-    expect(selectModelForTier("anthropic", "claude-sonnet-4-5-20250929", "fast")).toBe("claude-3-5-haiku-20241022");
+  it("builds failover chain, routes 3 model tiers, honors overrides, and upgrades retired model IDs", () => {
+    expect(selectModelForTier("anthropic", "claude-sonnet-5-6", "reasoning")).toBe("claude-opus-5-6");
+    expect(selectModelForTier("anthropic", "claude-sonnet-5-6", "coding")).toBe("claude-sonnet-5-6");
+    expect(selectModelForTier("anthropic", "claude-sonnet-5-6", "fast")).toBe("claude-haiku-5-5");
+    expect(selectModelForTier("google", "gemini-4-neon", "reasoning")).toBe("gemini-4-carbon");
+    expect(selectModelForTier("openai", "gpt-6.2-sol", "reasoning")).toBe("gpt-6.3-astra");
+    expect(
+      selectModelForTier("anthropic", "claude-sonnet-5-6", "fast", { modelOverride: "claude-fable-5-2" })
+    ).toBe("claude-fable-5-2");
+    expect(
+      selectModelForTier("anthropic", "claude-sonnet-5-6", "reasoning", { disableTierRouting: true })
+    ).toBe("claude-sonnet-5-6");
+    expect(normalizeModelId("anthropic", "claude-sonnet-4-5-20250929")).toBe("claude-sonnet-5-6");
+    expect(normalizeModelId("anthropic", "claude-3-5-haiku-20241022")).toBe("claude-haiku-5-5");
+
+    const haikuCost = calculateLlmCost("anthropic", 1_000_000, 1_000_000, "claude-haiku-5-5").totalCost;
+    const sonnetCost = calculateLlmCost("anthropic", 1_000_000, 1_000_000, "claude-sonnet-5-6").totalCost;
+    const opusCost = calculateLlmCost("anthropic", 1_000_000, 1_000_000, "claude-opus-5-6").totalCost;
+    expect(haikuCost).toBeCloseTo(0.6, 4);
+    expect(sonnetCost).toBeCloseTo(12.0, 4);
+    expect(opusCost).toBeCloseTo(24.0, 4);
+
     const chain = resolveFailoverChain({
       provider: "anthropic",
-      model: "claude-sonnet-4-5-20250929",
+      model: "claude-sonnet-5-6",
       anthropicApiKey: "sk-ant-test",
       googleApiKey: "AIza-test",
       fallbackProviders: ["google", "openai"],
@@ -338,10 +359,12 @@ describe("Specialized Personas & Deterministic Quality Gates", () => {
         customInstructions: "Use PostgreSQL 16 partitioning.",
         temperature: 0.05,
         modelTier: null,
+        modelOverride: "claude-fable-5-2",
         enabled: true,
       },
     });
     expect(built.tier).toBe("reasoning");
+    expect(built.modelOverride).toBe("claude-fable-5-2");
     expect(built.temperature).toBe(0.05);
     expect(built.systemPrompt).toContain("tenant_id");
     expect(built.systemPrompt).toContain("PostgreSQL 16 partitioning");

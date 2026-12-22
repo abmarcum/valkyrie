@@ -83,7 +83,9 @@ model KnowledgeDoc {
 model SystemSetting {
   id                   String   @id @default("global")
   selectedProvider     String   @default("anthropic") // anthropic, google, openai
-  selectedModel        String   @default("claude-sonnet-4-5-20250929")
+  selectedModel        String   @default("claude-sonnet-5-6")
+  reasoningModel       String   @default("")
+  fastModel            String   @default("")
   anthropicApiKeyEnc   String   @default("")
   googleApiKeyEnc      String   @default("")
   openaiApiKeyEnc      String   @default("")
@@ -106,6 +108,7 @@ model PersonaOverride {
   customInstructions String   @default("") @db.Text
   temperature        Float?
   modelTier          String?  // reasoning, coding, fast
+  modelOverride      String   @default("")
   enabled            Boolean  @default(true)
   updatedAt          DateTime @updatedAt
 }
