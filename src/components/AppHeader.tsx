@@ -34,7 +34,6 @@ export function AppHeader({
             href="/dashboard"
             className="flex items-center gap-2.5 hover:opacity-80 transition-opacity"
           >
-            {/* eslint-disable-next-line @next/next/no-img-element */}
             <img
               src="/valkyrie-logo.jpg"
               alt="Valkyrie"

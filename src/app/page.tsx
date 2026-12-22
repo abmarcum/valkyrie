@@ -6,7 +6,6 @@ export default function HomePage() {
       <header className="bg-white/85 backdrop-blur-xl border-b border-black/[0.06] sticky top-0 z-20">
         <div className="max-w-6xl mx-auto px-6 h-16 flex items-center justify-between">
           <div className="flex items-center gap-2.5">
-            {/* eslint-disable-next-line @next/next/no-img-element */}
             <img
               src="/valkyrie-logo.jpg"
               alt="Valkyrie"

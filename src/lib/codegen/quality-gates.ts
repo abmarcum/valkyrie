@@ -178,7 +178,7 @@ export function validateImportsAndManifests(
       for (const rawLine of reqFile.content.split(/\r?\n/)) {
         const line = rawLine.trim().split("#")[0].trim();
         if (!line) continue;
-        const pkgName = line.split(/[=<>!~\[\s]/)[0].trim().toLowerCase().replace(/-/g, "_");
+        const pkgName = line.split(/[=<>!~[\s]/)[0].trim().toLowerCase().replace(/-/g, "_");
         if (pkgName) declaredReqs.add(pkgName);
       }
     }

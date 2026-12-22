@@ -4,13 +4,13 @@
   "private": true,
   "scripts": {
     "dev": "next dev",
-    "build": "prisma generate && next build",
+    "build": "PRISMA_HIDE_UPDATE_MESSAGE=1 NEXT_TELEMETRY_DISABLED=1 prisma generate --no-hints && NEXT_TELEMETRY_DISABLED=1 next build",
     "start": "next start",
-    "lint": "eslint",
+    "lint": "eslint src",
     "typecheck": "tsc --noEmit",
     "test": "vitest run",
-    "db:generate": "prisma generate",
-    "db:push": "prisma db push",
+    "db:generate": "PRISMA_HIDE_UPDATE_MESSAGE=1 prisma generate --no-hints",
+    "db:push": "PRISMA_HIDE_UPDATE_MESSAGE=1 prisma db push",
     "db:studio": "prisma studio"
   },
   "dependencies": {
@@ -26,17 +26,28 @@
     "zod": "^3.24.2"
   },
   "devDependencies": {
+    "@eslint/js": "^10.0.1",
     "@tailwindcss/postcss": "^4",
     "@types/jsonwebtoken": "^9.0.9",
     "@types/node": "^22",
     "@types/pdf-parse": "^1.1.4",
     "@types/react": "^19",
     "@types/react-dom": "^19",
-    "eslint": "^9",
-    "eslint-config-next": "16.2.10",
+    "eslint": "^10.17.0",
     "prisma": "^6.16.0",
     "tailwindcss": "^4",
     "typescript": "^5",
+    "typescript-eslint": "^8.77.0",
     "vitest": "^3.0.9"
+  },
+  "allowScripts": {
+    "@prisma/client@6.19.3": true,
+    "@prisma/engines@6.19.3": true,
+    "@swc/core@1.16.30": true,
+    "cbor-extract@2.2.3": true,
+    "esbuild@0.28.2": true,
+    "fsevents@2.3.3": true,
+    "prisma@6.19.3": true,
+    "sharp@0.34.5": true
   }
 }

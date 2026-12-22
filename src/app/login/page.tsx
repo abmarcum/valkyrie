@@ -74,7 +74,6 @@ export default function LoginPage() {
       <header className="bg-white/80 backdrop-blur-xl border-b border-black/[0.06] sticky top-0 z-10">
         <div className="max-w-6xl w-full mx-auto px-6 h-16 flex items-center justify-between">
           <Link href="/" className="flex items-center gap-2.5 hover:opacity-80 transition-opacity">
-            {/* eslint-disable-next-line @next/next/no-img-element */}
             <img
               src="/valkyrie-logo.jpg"
               alt="Valkyrie"
@@ -88,7 +87,6 @@ export default function LoginPage() {
       <main className="flex-1 flex items-center justify-center px-6 py-12">
         <div className="w-full max-w-md bg-white border border-black/[0.08] rounded-3xl p-8 sm:p-10 shadow-[0_8px_30px_rgba(0,0,0,0.06)] space-y-7">
           <div className="text-center space-y-2">
-            {/* eslint-disable-next-line @next/next/no-img-element */}
             <img
               src="/valkyrie-logo.jpg"
               alt="Valkyrie"

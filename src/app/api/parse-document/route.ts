@@ -10,11 +10,16 @@ const ALLOWED_TEXT_EXTS = new Set([
 ]);
 
 function sanitizeFilename(raw: string): string {
-  return raw
-    .replace(/[/\\]/g, "_")
-    .replace(/[\x00-\x1f\x7f]/g, "")
-    .trim()
-    .slice(0, 180) || "document";
+  return (
+    Array.from(raw.replace(/[/\\]/g, "_"))
+      .filter((ch) => {
+        const code = ch.charCodeAt(0);
+        return code >= 0x20 && code !== 0x7f;
+      })
+      .join("")
+      .trim()
+      .slice(0, 180) || "document"
+  );
 }
 
 export async function POST(request: Request) {

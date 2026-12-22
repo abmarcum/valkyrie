@@ -52,8 +52,8 @@ export async function GET(request: Request) {
     return failRedirect("invalid_oidc_state");
   }
 
-  let savedState = "";
-  let codeVerifier = "";
+  let savedState: string;
+  let codeVerifier: string;
   try {
     const parsed = JSON.parse(rawStateCookie) as { state?: string; codeVerifier?: string };
     savedState = parsed.state || "";
