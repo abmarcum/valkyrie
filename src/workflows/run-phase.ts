@@ -4,7 +4,9 @@ import {
   markRunStatusStep,
   prepareScaffoldsStep,
   runCodeReviewAndComplianceStep,
-  runPlanningStageStep,
+  runPlanningContractStep,
+  runPlanningPrdStep,
+  runPlanningSpecsStep,
   runSecurityAuditStep,
   runVerificationStep,
   synthesizeWaveStep,
@@ -50,7 +52,15 @@ export async function runPhaseWorkflow(
   try {
     for (const phase of phasesToRun) {
       if (phase === "PLANNING") {
-        const plan = await runPlanningStageStep(projectId);
+        const prdStep = await runPlanningPrdStep(projectId, forceRestart);
+        if (!prdStep.ok) {
+          return { status: prdStep.budgetExceeded ? "BUDGET_EXCEEDED" : "CANCELLED" };
+        }
+        const specsStep = await runPlanningSpecsStep(projectId, forceRestart);
+        if (!specsStep.ok) {
+          return { status: specsStep.budgetExceeded ? "BUDGET_EXCEEDED" : "CANCELLED" };
+        }
+        const plan = await runPlanningContractStep(projectId);
         if (!plan.ok) {
           return { status: plan.budgetExceeded ? "BUDGET_EXCEEDED" : "CANCELLED" };
         }

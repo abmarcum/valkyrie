@@ -4,7 +4,9 @@ import {
   markRunStatusStep,
   prepareScaffoldsStep,
   runCodeReviewAndComplianceStep,
-  runPlanningStageStep,
+  runPlanningContractStep,
+  runPlanningPrdStep,
+  runPlanningSpecsStep,
   runSecurityAuditStep,
   runVerificationStep,
   synthesizeWaveStep,
@@ -28,8 +30,16 @@ export async function generateEnterpriseAppWorkflow(projectId: string) {
   "use workflow";
 
   try {
-    // 1. Planning, Enterprise ADRs, OpenAPI 3.1 & Contract DAG
-    const plan = await runPlanningStageStep(projectId);
+    // 1. Atomic, checkpointed Planning steps (each with its own fresh Fluid Compute window)
+    const prdStep = await runPlanningPrdStep(projectId);
+    if (!prdStep.ok) {
+      return { status: prdStep.budgetExceeded ? "BUDGET_EXCEEDED" : "CANCELLED" };
+    }
+    const specsStep = await runPlanningSpecsStep(projectId);
+    if (!specsStep.ok) {
+      return { status: specsStep.budgetExceeded ? "BUDGET_EXCEEDED" : "CANCELLED" };
+    }
+    const plan = await runPlanningContractStep(projectId);
     if (!plan.ok) {
       return { status: plan.budgetExceeded ? "BUDGET_EXCEEDED" : "CANCELLED" };
     }

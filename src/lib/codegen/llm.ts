@@ -266,14 +266,16 @@ export async function callLlmWithTools(params: {
   temperature?: number;
   maxTokens?: number;
 }): Promise<LlmResponse> {
-  const chain = resolveFailoverChain(params.config, params.tier || "coding", params.modelOverride);
-  let lastError: unknown = null;
+  const tier = params.tier || "coding";
+  const chain = resolveFailoverChain(params.config, tier, params.modelOverride);
+  const errors: string[] = [];
 
   for (let i = 0; i < chain.length; i++) {
     const candidate = chain[i];
     try {
       return await callSingleProvider({
         ...params,
+        tier,
         config: {
           ...params.config,
           provider: candidate.provider,
@@ -281,20 +283,21 @@ export async function callLlmWithTools(params: {
         },
       });
     } catch (err) {
-      lastError = err;
+      const msg = err instanceof Error ? err.message : String(err);
+      errors.push(`[${candidate.provider}/${candidate.model}] ${msg}`);
       if (i < chain.length - 1) {
         console.warn(
-          `[LlmFailover] Provider '${candidate.provider}' (${candidate.model}) failed: ${
-            err instanceof Error ? err.message : String(err)
-          }. Failing over to '${chain[i + 1].provider}'.`
+          `[LlmFailover] Provider '${candidate.provider}' (${candidate.model}) failed: ${msg}. Failing over to '${chain[i + 1].provider}'.`
         );
       }
     }
   }
 
-  throw lastError instanceof Error
-    ? lastError
-    : new Error("All configured LLM providers failed. Check your API keys in /admin.");
+  throw new Error(
+    errors.length > 0
+      ? errors.join(" | ")
+      : "All configured LLM providers failed. Check your API keys in /admin."
+  );
 }
 
 async function callSingleProvider(params: {
@@ -303,6 +306,7 @@ async function callSingleProvider(params: {
   cacheablePrefix?: string;
   messages: AgentToolTurnMessage[];
   tools: ToolDefinition[];
+  tier?: ModelTier;
   temperature?: number;
   maxTokens?: number;
 }): Promise<LlmResponse> {
@@ -312,6 +316,7 @@ async function callSingleProvider(params: {
     cacheablePrefix,
     messages,
     tools,
+    tier = "coding",
     temperature = 0.2,
     maxTokens = 16384,
   } = params;
@@ -708,13 +713,26 @@ async function callSingleProvider(params: {
     }
   }
 
+  const isGeminiThinkingModel =
+    activeModel.startsWith("gemini-3") ||
+    activeModel.startsWith("gemini-4") ||
+    activeModel.startsWith("gemini-2.5");
+
+  const generationConfig: Record<string, unknown> = {
+    temperature,
+    maxOutputTokens: Math.max(maxTokens, 16384),
+  };
+  if (isGeminiThinkingModel) {
+    // Bound thinking level so Gemini 3/4 responds cleanly within serverless step budgets
+    generationConfig.thinkingConfig = {
+      thinkingLevel: tier === "reasoning" ? "medium" : "low",
+    };
+  }
+
   const requestBody: Record<string, unknown> = {
     systemInstruction: { parts: [{ text: fullSystem }] },
     contents,
-    generationConfig: {
-      temperature,
-      maxOutputTokens: maxTokens,
-    },
+    generationConfig,
   };
   if (tools.length > 0) {
     requestBody.tools = [

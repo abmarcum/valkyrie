@@ -69,17 +69,20 @@ async function getRuntimeContext(modelOverrideJson?: string | null): Promise<{
     }
   }
 
+  const isPinnedBenchmark = Boolean(modelOverrideJson);
+
   return {
     config: {
       provider,
       model,
       reasoningModel: settings.reasoningModel,
       fastModel: settings.fastModel,
-      disableTierRouting: Boolean(modelOverrideJson),
+      disableTierRouting: isPinnedBenchmark,
       anthropicApiKey: settings.anthropicApiKey,
       googleApiKey: settings.googleApiKey,
       openaiApiKey: settings.openaiApiKey,
-      fallbackProviders: settings.fallbackProviders,
+      // Never fail over to another provider on a pinned A/B benchmark arm
+      fallbackProviders: isPinnedBenchmark ? [] : settings.fallbackProviders,
     },
     sandboxEnabled: settings.sandboxEnabled,
     githubToken: settings.githubToken,
@@ -121,36 +124,19 @@ export async function markRunStatusStep(
   await appendRunLog(projectId, agent, message, type, status);
 }
 
-/**
- * Stage 1: Planning, Enterprise ADRs, OpenAPI 3.1 Contract & Dependency DAG
- */
-export async function runPlanningStageStep(projectId: string): Promise<{
-  ok: boolean;
-  autopilot: boolean;
-  budgetExceeded?: boolean;
-  cancelled?: boolean;
-  waveCount: number;
-  fileCount: number;
-}> {
-  "use step";
-
-  if (await isRunCancelled(projectId)) {
-    return { ok: false, autopilot: false, cancelled: true, waveCount: 0, fileCount: 0 };
-  }
-
-  const project = await prisma.project.findUnique({ where: { id: projectId } });
-  if (!project) throw new Error(`Project '${projectId}' not found.`);
-
-  const budget = await checkProjectBudget(projectId);
-  if (!budget.allowed) {
-    await appendRunLog(projectId, "Budget Guard", budget.reason || "Budget exceeded", "warning", "BUDGET_EXCEEDED");
-    return { ok: false, autopilot: project.autopilot, budgetExceeded: true, waveCount: 0, fileCount: 0 };
-  }
-
+async function buildProjectFullBrief(project: {
+  id: string;
+  tenantId: string;
+  name: string;
+  inputMode: string;
+  description: string;
+  programmingLanguage: string;
+  deployTarget: string;
+  dbPlatform: string;
+  projectScope: string;
+  architectureInputJson: string | null;
+}) {
   const eaInput = parseEaInput(project.architectureInputJson);
-  const isEaMode = project.inputMode === "enterprise_architecture";
-  const hasCompliance = Boolean(eaInput?.complianceFrameworks && eaInput.complianceFrameworks.length > 0);
-
   const brief = formatEnterpriseSpecification({
     projectName: project.name,
     inputMode: project.inputMode,
@@ -161,22 +147,58 @@ export async function runPlanningStageStep(projectId: string): Promise<{
     projectScope: project.projectScope,
     architectureInput: eaInput,
   });
-
-  const { config, orgPlaybook, overrides } = await getRuntimeContext(project.modelOverrideJson);
-
-  // Retrieve relevant Enterprise Knowledge Base docs / Golden Templates (RAG)
   const kb = await retrieveKnowledgeContext(project.tenantId, brief, 3);
   const fullBrief = kb.formattedContext ? `${brief}\n\n${kb.formattedContext}` : brief;
-  if (kb.matches.length > 0) {
+  return { eaInput, fullBrief, kbMatches: kb.matches };
+}
+
+/**
+ * Stage 1a: Enterprise ADR (EA mode) & Traceable Product Requirements Document (docs/prd.md)
+ */
+export async function runPlanningPrdStep(
+  projectId: string,
+  forceRestart: boolean = false
+): Promise<{
+  ok: boolean;
+  autopilot: boolean;
+  budgetExceeded?: boolean;
+  cancelled?: boolean;
+}> {
+  "use step";
+
+  if (await isRunCancelled(projectId)) {
+    return { ok: false, autopilot: false, cancelled: true };
+  }
+
+  const project = await prisma.project.findUnique({ where: { id: projectId } });
+  if (!project) throw new Error(`Project '${projectId}' not found.`);
+
+  const budget = await checkProjectBudget(projectId);
+  if (!budget.allowed) {
+    await appendRunLog(projectId, "Budget Guard", budget.reason || "Budget exceeded", "warning", "BUDGET_EXCEEDED");
+    return { ok: false, autopilot: project.autopilot, budgetExceeded: true };
+  }
+
+  const existingFiles = forceRestart ? [] : await loadAllProjectFiles(projectId);
+  const existingPrd = existingFiles.find((f) => f.path === "docs/prd.md")?.content;
+  if (!forceRestart && existingPrd && existingPrd.trim().length > 100) {
+    await appendRunLog(projectId, "Product Manager", "Reusing saved docs/prd.md from checkpoint.", "info", "PLANNING");
+    return { ok: true, autopilot: project.autopilot };
+  }
+
+  const isEaMode = project.inputMode === "enterprise_architecture";
+  const { fullBrief, kbMatches } = await buildProjectFullBrief(project);
+  const { config, orgPlaybook, overrides } = await getRuntimeContext(project.modelOverrideJson);
+
+  if (kbMatches.length > 0) {
     await appendRunLog(
       projectId,
       "Knowledge Base",
-      `Injected ${kb.matches.length} Golden Template / Knowledge doc(s): ${kb.matches.map((m) => m.title).join(", ")}.`,
+      `Injected ${kbMatches.length} Golden Template / Knowledge doc(s): ${kbMatches.map((m) => m.title).join(", ")}.`,
       "info"
     );
   }
 
-  // 1a. Optional Enterprise Architect ADR normalization (when in EA mode)
   let adrText = "";
   const eaPersona = buildPersonaSystemPrompt("enterprise_architect", {
     override: overrides.get("enterprise_architect"),
@@ -211,7 +233,6 @@ export async function runPlanningStageStep(projectId: string): Promise<{
     await appendRunLog(projectId, "Enterprise Architect", "Published docs/adr/0001-enterprise-architecture.md.", "success");
   }
 
-  // 1b. Product Manager PRD with traceable FR-*/NFR-*/SEC-* IDs
   await appendRunLog(
     projectId,
     "Product Manager",
@@ -243,16 +264,56 @@ export async function runPlanningStageStep(projectId: string): Promise<{
   });
   await appendRunLog(projectId, "Product Manager", "Completed docs/prd.md.", "success");
 
+  return { ok: true, autopilot: project.autopilot };
+}
+
+/**
+ * Stage 1b: Parallel Architecture, OpenAPI 3.1, Data Schema, UI/UX, Threat Model, AsyncAPI & AI Eval Specs
+ */
+export async function runPlanningSpecsStep(
+  projectId: string,
+  forceRestart: boolean = false
+): Promise<{
+  ok: boolean;
+  autopilot: boolean;
+  budgetExceeded?: boolean;
+  cancelled?: boolean;
+}> {
+  "use step";
+
   if (await isRunCancelled(projectId)) {
-    return { ok: false, autopilot: project.autopilot, cancelled: true, waveCount: 0, fileCount: 0 };
+    return { ok: false, autopilot: false, cancelled: true };
   }
 
-  // 1c. Parallel Architecture, OpenAPI 3.1 Contract, Data Schema, UI/UX, and Security Threat Model
+  const project = await prisma.project.findUnique({ where: { id: projectId } });
+  if (!project) throw new Error(`Project '${projectId}' not found.`);
+
+  const budget = await checkProjectBudget(projectId);
+  if (!budget.allowed) {
+    await appendRunLog(projectId, "Budget Guard", budget.reason || "Budget exceeded", "warning", "BUDGET_EXCEEDED");
+    return { ok: false, autopilot: project.autopilot, budgetExceeded: true };
+  }
+
+  const existingFiles = await loadAllProjectFiles(projectId);
+  const existingArch = existingFiles.find((f) => f.path === "docs/architecture.md")?.content;
+  if (!forceRestart && existingArch && existingArch.trim().length > 100) {
+    await appendRunLog(projectId, "Software Architect", "Reusing saved architecture & contract specs from checkpoint.", "info");
+    return { ok: true, autopilot: project.autopilot };
+  }
+
+  const prdText = existingFiles.find((f) => f.path === "docs/prd.md")?.content || "";
+  const adrText = existingFiles.find((f) => f.path === "docs/adr/0001-enterprise-architecture.md")?.content || "";
+  const isEaMode = project.inputMode === "enterprise_architecture";
+  const { eaInput, fullBrief } = await buildProjectFullBrief(project);
+  const hasCompliance = Boolean(eaInput?.complianceFrameworks && eaInput.complianceFrameworks.length > 0);
+  const { config, orgPlaybook, overrides } = await getRuntimeContext(project.modelOverrideJson);
+
   await appendRunLog(
     projectId,
     "Software Architect",
     "Synthesizing Architecture, OpenAPI 3.1 Contract, Data Schema, UI/UX Spec, and Security Threat Model in parallel...",
-    "info"
+    "info",
+    "PLANNING"
   );
 
   const archPersona = buildPersonaSystemPrompt("software_architect", {
@@ -301,7 +362,7 @@ export async function runPlanningStageStep(projectId: string): Promise<{
   const sharedContext = [
     fullBrief,
     adrText ? `\n## Enterprise ADR\n${adrText.slice(0, 5000)}` : "",
-    `\n## Approved PRD\n${prdRes.text.slice(0, 12_000)}`,
+    `\n## Approved PRD\n${prdText.slice(0, 12_000)}`,
   ]
     .filter(Boolean)
     .join("\n");
@@ -434,21 +495,57 @@ export async function runPlanningStageStep(projectId: string): Promise<{
     upsertProjectFile({ projectId, filePath: "docs/security_threat_model.md", content: secRes.text.trim() + "\n", agent: "Security Engineer", reason: "Initial threat model", role: "docs" }),
   ]);
 
-  // 1d. Machine-Readable Contract & DAG
-  await appendRunLog(projectId, "Software Architect", "Building Contract-First Dependency DAG with FR-* traceability (docs/contract.json)...", "info");
+  await appendRunLog(projectId, "Software Architect", "Completed architecture, OpenAPI, database, UI/UX, and security specs.", "success");
+  return { ok: true, autopilot: project.autopilot };
+}
+
+/**
+ * Stage 1c: Machine-Readable Contract & Dependency DAG (docs/contract.json)
+ */
+export async function runPlanningContractStep(projectId: string): Promise<{
+  ok: boolean;
+  autopilot: boolean;
+  budgetExceeded?: boolean;
+  cancelled?: boolean;
+  waveCount: number;
+  fileCount: number;
+}> {
+  "use step";
+
+  if (await isRunCancelled(projectId)) {
+    return { ok: false, autopilot: false, cancelled: true, waveCount: 0, fileCount: 0 };
+  }
+
+  const project = await prisma.project.findUnique({ where: { id: projectId } });
+  if (!project) throw new Error(`Project '${projectId}' not found.`);
+
+  const budget = await checkProjectBudget(projectId);
+  if (!budget.allowed) {
+    await appendRunLog(projectId, "Budget Guard", budget.reason || "Budget exceeded", "warning", "BUDGET_EXCEEDED");
+    return { ok: false, autopilot: project.autopilot, budgetExceeded: true, waveCount: 0, fileCount: 0 };
+  }
+
+  const files = await loadAllProjectFiles(projectId);
+  const { config, orgPlaybook, overrides } = await getRuntimeContext(project.modelOverrideJson);
+  const archPersona = buildPersonaSystemPrompt("software_architect", {
+    override: overrides.get("software_architect"),
+    orgPlaybook,
+  });
+
+  await appendRunLog(projectId, "Software Architect", "Building Contract-First Dependency DAG with FR-* traceability (docs/contract.json)...", "info", "PLANNING");
   const { maxFiles, instruction } = getScopeMaxFiles(project.projectScope);
   const contractPrompt = buildContractPrompt({
     language: project.programmingLanguage,
     projectName: project.name,
     scopeInstruction: instruction,
     workspaceTopology: project.workspaceTopology,
-    prd: prdRes.text,
-    architecture: archRes.text,
-    openapi: openApiClean || undefined,
-    asyncapi: asyncApiClean || undefined,
-    database: dataRes.text,
-    ui: uiRes.text,
-    security: secRes.text,
+    prd: files.find((f) => f.path === "docs/prd.md")?.content || "",
+    architecture: files.find((f) => f.path === "docs/architecture.md")?.content || "",
+    openapi: files.find((f) => f.path === "docs/openapi.yaml")?.content || undefined,
+    asyncapi: files.find((f) => f.path === "docs/asyncapi.yaml")?.content || undefined,
+    database: files.find((f) => f.path === "docs/database.md")?.content || "",
+    ui: files.find((f) => f.path === "docs/ui_ux.md")?.content || "",
+    security: files.find((f) => f.path === "docs/security_threat_model.md")?.content || "",
   });
 
   const contractRes = await callLlmText({
