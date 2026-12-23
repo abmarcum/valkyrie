@@ -4,7 +4,9 @@ import {
   markRunStatusStep,
   prepareScaffoldsStep,
   runCodeReviewAndComplianceStep,
-  runPlanningStageStep,
+  runPlanningContractStep,
+  runPlanningPrdStep,
+  runPlanningSpecsStep,
   runSecurityAuditStep,
   runVerificationStep,
   synthesizeWaveStep,
@@ -21,7 +23,15 @@ export async function resumeEnterpriseAppWorkflow(projectId: string) {
     const resumePlan = await loadResumePlanStep(projectId);
 
     if (!resumePlan.hasContract) {
-      const plan = await runPlanningStageStep(projectId);
+      const prdStep = await runPlanningPrdStep(projectId);
+      if (!prdStep.ok) {
+        return { status: prdStep.budgetExceeded ? "BUDGET_EXCEEDED" : "CANCELLED" };
+      }
+      const specsStep = await runPlanningSpecsStep(projectId);
+      if (!specsStep.ok) {
+        return { status: specsStep.budgetExceeded ? "BUDGET_EXCEEDED" : "CANCELLED" };
+      }
+      const plan = await runPlanningContractStep(projectId);
       if (!plan.ok) {
         return { status: plan.budgetExceeded ? "BUDGET_EXCEEDED" : "CANCELLED" };
       }

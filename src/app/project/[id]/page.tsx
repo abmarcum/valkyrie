@@ -127,17 +127,25 @@ export default function ProjectRunPage() {
   const [deployingPreview, setDeployingPreview] = useState(false);
   const [repoUrlInput, setRepoUrlInput] = useState("");
   const repoUrlInitializedRef = useRef(false);
+  const runEtagRef = useRef<string | null>(null);
   const [pushingPr, setPushingPr] = useState(false);
   const [peerApproving, setPeerApproving] = useState(false);
 
-  const fetchRun = useCallback(async () => {
+  const fetchRun = useCallback(async (force: boolean = false) => {
     if (!projectId) return;
-    const res = await fetch(`/api/projects/${encodeURIComponent(projectId)}`);
+    const headers: Record<string, string> = {};
+    if (!force && runEtagRef.current) {
+      headers["If-None-Match"] = runEtagRef.current;
+    }
+    const res = await fetch(`/api/projects/${encodeURIComponent(projectId)}`, { headers });
+    if (res.status === 304) return;
     if (res.status === 401) {
       router.replace("/login");
       return;
     }
     if (res.ok) {
+      const etag = res.headers.get("etag");
+      if (etag) runEtagRef.current = etag;
       const data = (await res.json()) as RunDetails;
       setRun(data);
       if (data.vcsRepoUrl && !repoUrlInitializedRef.current) {

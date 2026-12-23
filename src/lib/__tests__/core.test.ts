@@ -30,6 +30,11 @@ import {
   checkBudgetGuard,
 } from "../codegen/security-scan";
 import { normalizeModelId, resolveFailoverChain, selectModelForTier } from "../codegen/llm";
+import {
+  buildDeterministicDependabotYml,
+  buildDeterministicEnvExample,
+  isClearlyHeadlessBackend,
+} from "../codegen/deterministic-generators";
 import { calculateLlmCost } from "../settings";
 import { extractGithubRepoPath } from "../delivery/github-api";
 import {
@@ -518,5 +523,23 @@ paths:
     expect(cleanSvg).not.toContain("onload=");
     expect(cleanSvg).not.toContain("javascript:");
     expect(cleanSvg).toContain("<rect");
+  });
+
+  it("generates .env.example, dependabot.yml, and headless backend detection deterministically", () => {
+    const env = buildDeterministicEnvExample(["DATABASE_URL", "JWT_SECRET", "PORT"]);
+    expect(env.addedVars).toEqual(["DATABASE_URL", "JWT_SECRET", "PORT"]);
+    expect(env.content).toContain("DATABASE_URL=postgresql://");
+    expect(env.content).toContain("PORT=8080");
+
+    const appended = buildDeterministicEnvExample(["PORT", "REDIS_URL"], env.content);
+    expect(appended.addedVars).toEqual(["REDIS_URL"]);
+    expect(appended.content).toContain("REDIS_URL=redis://");
+
+    const dep = buildDeterministicDependabotYml("python");
+    expect(dep).toContain('package-ecosystem: "pip"');
+    expect(dep).toContain('package-ecosystem: "github-actions"');
+
+    expect(isClearlyHeadlessBackend("Build a multi-tenant invoicing REST API with PostgreSQL")).toBe(true);
+    expect(isClearlyHeadlessBackend("Build a React dashboard portal with REST API")).toBe(false);
   });
 });

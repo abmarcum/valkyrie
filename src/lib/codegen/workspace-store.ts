@@ -38,6 +38,21 @@ export async function loadAllProjectFiles(
   });
 }
 
+export async function loadProjectFilesByPaths(
+  projectId: string,
+  paths: string[]
+): Promise<Array<{ path: string; content: string; role: string }>> {
+  const cleanPaths = paths
+    .map((p) => normalizeVirtualPath(p))
+    .filter((p) => isValidFilePath(p));
+  if (cleanPaths.length === 0) return [];
+  return prisma.projectFile.findMany({
+    where: { projectId, path: { in: cleanPaths } },
+    select: { path: true, content: true, role: true },
+    orderBy: { path: "asc" },
+  });
+}
+
 export async function getProjectFile(projectId: string, rawPath: string) {
   const clean = normalizeVirtualPath(rawPath);
   if (!isValidFilePath(clean)) return null;

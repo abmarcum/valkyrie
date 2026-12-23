@@ -266,14 +266,16 @@ export async function callLlmWithTools(params: {
   temperature?: number;
   maxTokens?: number;
 }): Promise<LlmResponse> {
-  const chain = resolveFailoverChain(params.config, params.tier || "coding", params.modelOverride);
-  let lastError: unknown = null;
+  const tier = params.tier || "coding";
+  const chain = resolveFailoverChain(params.config, tier, params.modelOverride);
+  const errors: string[] = [];
 
   for (let i = 0; i < chain.length; i++) {
     const candidate = chain[i];
     try {
       return await callSingleProvider({
         ...params,
+        tier,
         config: {
           ...params.config,
           provider: candidate.provider,
@@ -281,20 +283,21 @@ export async function callLlmWithTools(params: {
         },
       });
     } catch (err) {
-      lastError = err;
+      const msg = err instanceof Error ? err.message : String(err);
+      errors.push(`[${candidate.provider}/${candidate.model}] ${msg}`);
       if (i < chain.length - 1) {
         console.warn(
-          `[LlmFailover] Provider '${candidate.provider}' (${candidate.model}) failed: ${
-            err instanceof Error ? err.message : String(err)
-          }. Failing over to '${chain[i + 1].provider}'.`
+          `[LlmFailover] Provider '${candidate.provider}' (${candidate.model}) failed: ${msg}. Failing over to '${chain[i + 1].provider}'.`
         );
       }
     }
   }
 
-  throw lastError instanceof Error
-    ? lastError
-    : new Error("All configured LLM providers failed. Check your API keys in /admin.");
+  throw new Error(
+    errors.length > 0
+      ? errors.join(" | ")
+      : "All configured LLM providers failed. Check your API keys in /admin."
+  );
 }
 
 async function callSingleProvider(params: {
@@ -303,6 +306,7 @@ async function callSingleProvider(params: {
   cacheablePrefix?: string;
   messages: AgentToolTurnMessage[];
   tools: ToolDefinition[];
+  tier?: ModelTier;
   temperature?: number;
   maxTokens?: number;
 }): Promise<LlmResponse> {
@@ -312,6 +316,7 @@ async function callSingleProvider(params: {
     cacheablePrefix,
     messages,
     tools,
+    tier = "coding",
     temperature = 0.2,
     maxTokens = 16384,
   } = params;
@@ -323,7 +328,9 @@ async function callSingleProvider(params: {
     const apiKey = config.anthropicApiKey || process.env.ANTHROPIC_API_KEY || "";
     if (!apiKey) throw new Error("Anthropic API key is not configured.");
 
-    const systemBlocks: Array<Record<string, unknown>> = [{ type: "text", text: systemPrompt }];
+    // Put shared cacheablePrefix FIRST so Anthropic's prefix cache hits across personas
+    // (prefix caching matches from byte 0: tools -> system[0] -> system[1] -> messages).
+    const systemBlocks: Array<Record<string, unknown>> = [];
     if (cacheablePrefix && cacheablePrefix.trim().length > 0) {
       systemBlocks.push({
         type: "text",
@@ -331,9 +338,11 @@ async function callSingleProvider(params: {
         cache_control: { type: "ephemeral" },
       });
     }
+    systemBlocks.push({ type: "text", text: systemPrompt });
 
     const anthropicMessages: Array<Record<string, unknown>> = [];
-    for (const msg of messages) {
+    for (let mi = 0; mi < messages.length; mi++) {
+      const msg = messages[mi];
       if (msg.role === "user") {
         anthropicMessages.push({ role: "user", content: msg.text || "" });
       } else if (msg.role === "assistant") {
@@ -355,32 +364,49 @@ async function callSingleProvider(params: {
           });
         }
       } else if (msg.role === "tool" && msg.toolResults && msg.toolResults.length > 0) {
+        const isLastToolTurn = mi === messages.length - 1;
         anthropicMessages.push({
           role: "user",
-          content: msg.toolResults.map((tr) => ({
-            type: "tool_result",
-            tool_use_id: tr.toolCallId,
-            content: tr.content,
-            is_error: Boolean(tr.isError),
-          })),
+          content: msg.toolResults.map((tr, tri) => {
+            const block: Record<string, unknown> = {
+              type: "tool_result",
+              tool_use_id: tr.toolCallId,
+              content: tr.content,
+              is_error: Boolean(tr.isError),
+            };
+            // Cache the multi-turn prefix on the latest tool result (90% input discount on next turn)
+            if (isLastToolTurn && tri === msg.toolResults!.length - 1) {
+              block.cache_control = { type: "ephemeral" };
+            }
+            return block;
+          }),
         });
       }
     }
 
     // Anthropic API 2026-10-21 removes temperature/top_p/top_k globally (sending them returns 400).
-    // Claude 5.x adaptive thinking shares max_tokens with output, so ensure >= 16384 headroom.
+    // Bound adaptive thinking effort by tier to avoid burning high-effort reasoning tokens on boilerplate.
+    const anthropicEffort =
+      tier === "reasoning" ? "high" : tier === "coding" ? "medium" : "low";
     const body: Record<string, unknown> = {
       model: activeModel,
       max_tokens: Math.max(maxTokens, 16384),
       system: systemBlocks,
       messages: anthropicMessages,
+      output_config: { effort: anthropicEffort },
     };
     if (tools.length > 0) {
-      body.tools = tools.map((t) => ({
-        name: t.name,
-        description: t.description,
-        input_schema: t.inputSchema,
-      }));
+      body.tools = tools.map((t, idx) => {
+        const def: Record<string, unknown> = {
+          name: t.name,
+          description: t.description,
+          input_schema: t.inputSchema,
+        };
+        if (idx === tools.length - 1) {
+          def.cache_control = { type: "ephemeral" };
+        }
+        return def;
+      });
     }
 
     const response = await fetchWithTransientRetry("https://api.anthropic.com/v1/messages", {
@@ -447,7 +473,8 @@ async function callSingleProvider(params: {
       activeModel.startsWith("o4") ||
       activeModel.startsWith("gpt-5") ||
       activeModel.startsWith("gpt-6");
-    const fullSystem = cacheablePrefix ? `${systemPrompt}\n\n${cacheablePrefix}` : systemPrompt;
+    // Place shared cacheablePrefix first so OpenAI's automatic prefix cache hits across personas.
+    const fullSystem = cacheablePrefix ? `${cacheablePrefix}\n\n${systemPrompt}` : systemPrompt;
 
     // GPT-5 / GPT-6 / o-series reasoning models require the Responses API (/v1/responses)
     // to combine built-in reasoning with function tool calls cleanly.
@@ -488,6 +515,7 @@ async function callSingleProvider(params: {
         instructions: fullSystem,
         input: inputItems,
         max_output_tokens: Math.max(maxTokens, 16384),
+        reasoning: { effort: tier === "reasoning" ? "medium" : "low" },
       };
       if (tools.length > 0) {
         body.tools = tools.map((t) => ({
@@ -678,7 +706,8 @@ async function callSingleProvider(params: {
   const apiKey = config.googleApiKey || process.env.GEMINI_API_KEY || process.env.GOOGLE_API_KEY || "";
   if (!apiKey) throw new Error("Google Gemini API key is not configured.");
 
-  const fullSystem = cacheablePrefix ? `${systemPrompt}\n\n${cacheablePrefix}` : systemPrompt;
+  // Place shared cacheablePrefix first for optimal implicit prefix caching.
+  const fullSystem = cacheablePrefix ? `${cacheablePrefix}\n\n${systemPrompt}` : systemPrompt;
   const contents: Array<Record<string, unknown>> = [];
 
   for (const msg of messages) {
@@ -708,13 +737,26 @@ async function callSingleProvider(params: {
     }
   }
 
+  const isGeminiThinkingModel =
+    activeModel.startsWith("gemini-3") ||
+    activeModel.startsWith("gemini-4") ||
+    activeModel.startsWith("gemini-2.5");
+
+  const generationConfig: Record<string, unknown> = {
+    temperature,
+    maxOutputTokens: Math.max(maxTokens, 16384),
+  };
+  if (isGeminiThinkingModel) {
+    // Bound thinking level so Gemini 3/4 responds cleanly within serverless step budgets
+    generationConfig.thinkingConfig = {
+      thinkingLevel: tier === "reasoning" ? "medium" : "low",
+    };
+  }
+
   const requestBody: Record<string, unknown> = {
     systemInstruction: { parts: [{ text: fullSystem }] },
     contents,
-    generationConfig: {
-      temperature,
-      maxOutputTokens: maxTokens,
-    },
+    generationConfig,
   };
   if (tools.length > 0) {
     requestBody.tools = [
