@@ -10,6 +10,7 @@ import {
   type VerificationScorecardData,
 } from "@/components/VerificationScorecard";
 import { DiffViewer, type FileDiffRecord } from "@/components/DiffViewer";
+import { CodeViewer } from "@/components/CodeViewer";
 import { MarkupPreview, isPreviewableMarkup } from "@/components/MarkupPreview";
 import { MermaidDiagramGallery } from "@/components/MermaidDiagram";
 import { OpenApiExplorer } from "@/components/OpenApiExplorer";
@@ -798,9 +799,7 @@ export default function ProjectRunPage() {
 
                 {(editorMode === "view" ||
                   (editorMode === "preview" && (!selectedPath || !isPreviewableMarkup(selectedPath)))) && (
-                  <pre className="text-xs font-mono leading-relaxed overflow-auto max-h-[520px] p-4 rounded-2xl bg-[#FAFAFC] border border-black/[0.05] text-[#1D1D1F] custom-scrollbar whitespace-pre-wrap">
-                    {fileContent || "Select a file to view its contents."}
-                  </pre>
+                  <CodeViewer filePath={selectedPath} content={fileContent} />
                 )}
 
                 {editorMode === "edit" && (
