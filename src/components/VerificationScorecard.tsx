@@ -59,6 +59,12 @@ export interface VerificationScorecardData {
     status: "pass" | "fail" | "pending";
     summary: string;
   };
+  smoke?: {
+    status: "pass" | "fail" | "pending" | "skipped";
+    summary: string;
+    endpoint?: string;
+    statusCode?: number;
+  };
   quality?: QualityGatesData;
   updatedAt: string;
 }
@@ -72,7 +78,7 @@ const PHASE_CONTROLS: Array<{ id: ScorecardPhaseId; label: string }> = [
   { id: "DOCUMENTING", label: "Docs & IaC" },
 ];
 
-function statusBadge(status: "pass" | "warn" | "fail" | "pending") {
+function statusBadge(status: "pass" | "warn" | "fail" | "pending" | "skipped") {
   if (status === "pass") return "bg-emerald-50 text-emerald-700 border-emerald-200/80";
   if (status === "warn") return "bg-amber-50 text-amber-800 border-amber-200/80";
   if (status === "fail") return "bg-red-50 text-red-600 border-red-200/80";
@@ -272,6 +278,23 @@ export function VerificationScorecard({
               </span>
             </div>
             <p className="text-xs text-[#6E6E73] leading-snug">{scorecard.build.summary}</p>
+            {scorecard.smoke && (
+              <div className="pt-1.5 mt-1.5 border-t border-black/[0.04] space-y-1">
+                <div className="flex items-center justify-between gap-1">
+                  <span className="text-[10px] font-medium uppercase tracking-wider text-[#86868B]">
+                    HTTP Smoke
+                  </span>
+                  <span
+                    className={`px-1.5 py-0.5 rounded-full text-[9px] font-semibold uppercase border ${statusBadge(
+                      scorecard.smoke.status
+                    )}`}
+                  >
+                    {scorecard.smoke.status}
+                  </span>
+                </div>
+                <p className="text-[11px] text-[#6E6E73] leading-snug">{scorecard.smoke.summary}</p>
+              </div>
+            )}
           </div>
           {onRunPhase && (
             <div className="flex items-center gap-1.5 pt-2 border-t border-black/[0.05]">
