@@ -37,12 +37,25 @@ export async function POST(
     enabled: settings.sandboxEnabled,
   });
 
+  const errorPreview =
+    sandboxRes.errors.length > 0 ? ` — ${sandboxRes.errors[0].replace(/\s+/g, " ").slice(0, 180)}` : "";
+
   const scorecard = buildVerificationScorecard(files, {
     language: project.programmingLanguage,
     buildStatus: !sandboxRes.executed ? "pending" : sandboxRes.buildPassed ? "pass" : "fail",
-    buildSummary: sandboxRes.buildSummary,
+    buildSummary:
+      sandboxRes.executed && !sandboxRes.buildPassed
+        ? `${sandboxRes.buildSummary}${errorPreview}`
+        : sandboxRes.buildSummary,
     testStatus: !sandboxRes.executed ? "pending" : sandboxRes.testsPassed ? "pass" : "fail",
-    testSummary: sandboxRes.testSummary,
+    testSummary:
+      sandboxRes.executed && sandboxRes.buildPassed && !sandboxRes.testsPassed
+        ? `${sandboxRes.testSummary}${errorPreview}`
+        : sandboxRes.testSummary,
+    smokeStatus: sandboxRes.smokeStatus,
+    smokeSummary: sandboxRes.smokeSummary,
+    smokeEndpoint: sandboxRes.smokeEndpoint,
+    smokeStatusCode: sandboxRes.smokeStatusCode,
   });
 
   await prisma.agentRun.update({
@@ -54,7 +67,7 @@ export async function POST(
     id,
     "QA Verification",
     sandboxRes.executed
-      ? `On-demand Vercel Sandbox verification: Build=${scorecard.build.status}, Tests=${scorecard.tests.status}, OWASP=${scorecard.security.status}.`
+      ? `On-demand Sandbox verification: Build=${scorecard.build.status}, Tests=${scorecard.tests.status}, Smoke=${scorecard.smoke?.status || "skipped"}, OWASP=${scorecard.security.status}.`
       : `On-demand OWASP security scan complete: ${scorecard.security.highCount} high, ${scorecard.security.mediumCount} medium finding(s).`,
     scorecard.overallStatus === "fail" ? "warning" : "success"
   );

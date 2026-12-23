@@ -25,6 +25,12 @@ export interface VerificationScorecard {
     status: "pass" | "fail" | "pending";
     summary: string;
   };
+  smoke?: {
+    status: "pass" | "fail" | "pending" | "skipped";
+    summary: string;
+    endpoint?: string;
+    statusCode?: number;
+  };
   quality?: QualityGatesReport;
   updatedAt: string;
 }
@@ -172,6 +178,10 @@ export function buildVerificationScorecard(
     buildSummary?: string;
     testStatus?: "pass" | "fail" | "pending";
     testSummary?: string;
+    smokeStatus?: "pass" | "fail" | "pending" | "skipped";
+    smokeSummary?: string;
+    smokeEndpoint?: string;
+    smokeStatusCode?: number;
   }
 ): VerificationScorecard {
   const findings = runStaticSecurityScan(files);
@@ -184,9 +194,16 @@ export function buildVerificationScorecard(
 
   const buildStatus = override?.buildStatus || "pending";
   const testStatus = override?.testStatus || "pending";
+  const smokeStatus = override?.smokeStatus;
 
   let overallStatus: VerificationScorecard["overallStatus"];
-  if (securityStatus === "fail" || buildStatus === "fail" || testStatus === "fail" || quality.status === "fail") {
+  if (
+    securityStatus === "fail" ||
+    buildStatus === "fail" ||
+    testStatus === "fail" ||
+    smokeStatus === "fail" ||
+    quality.status === "fail"
+  ) {
     overallStatus = "fail";
   } else if (securityStatus === "warn" || quality.status === "warn") {
     overallStatus = "warn";
@@ -211,17 +228,27 @@ export function buildVerificationScorecard(
       summary:
         override?.buildSummary ||
         (buildStatus === "pass"
-          ? "Build verified in Vercel Sandbox"
-          : "Enable Vercel Sandbox or run GitHub Actions CI to verify build"),
+          ? "Build verified in Sandbox"
+          : "Enable Sandbox or run CI to verify build"),
     },
     tests: {
       status: testStatus,
       summary:
         override?.testSummary ||
         (testStatus === "pass"
-          ? "All automated tests passed in Vercel Sandbox"
-          : "Enable Vercel Sandbox or run GitHub Actions CI to execute tests"),
+          ? "All automated tests passed in Sandbox"
+          : "Enable Sandbox or run CI to execute tests"),
     },
+    ...(smokeStatus
+      ? {
+          smoke: {
+            status: smokeStatus,
+            summary: override?.smokeSummary || "",
+            endpoint: override?.smokeEndpoint,
+            statusCode: override?.smokeStatusCode,
+          },
+        }
+      : {}),
     quality,
     updatedAt: new Date().toISOString(),
   };

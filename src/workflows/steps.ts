@@ -1305,10 +1305,12 @@ export async function runVerificationStep(projectId: string): Promise<{
     orgPlaybook,
   });
 
-  // Allow up to 2 surgical repair passes (e.g., pass 1 fixes build/type errors, pass 2 fixes any remaining test failures)
+  // Allow up to 2 surgical repair passes (e.g., pass 1 fixes build/type errors, pass 2 fixes test or HTTP startup failures)
   const MAX_QA_REPAIR_PASSES = 2;
   for (let pass = 1; pass <= MAX_QA_REPAIR_PASSES; pass++) {
-    if (!sandboxRes.executed || (sandboxRes.buildPassed && sandboxRes.testsPassed) || sandboxRes.errors.length === 0) {
+    const allChecksGreen =
+      sandboxRes.buildPassed && sandboxRes.testsPassed && sandboxRes.smokeStatus !== "fail";
+    if (!sandboxRes.executed || allChecksGreen || sandboxRes.errors.length === 0) {
       break;
     }
     const budget = await checkProjectBudget(projectId);
@@ -1318,10 +1320,15 @@ export async function runVerificationStep(projectId: string): Promise<{
     }
 
     const errorText = sandboxRes.errors.join("\n\n");
+    const failedPhaseLabel = !sandboxRes.buildPassed
+      ? "build"
+      : !sandboxRes.testsPassed
+        ? "tests"
+        : "HTTP smoke startup";
     await appendRunLog(
       projectId,
       "QA Engineer",
-      `Sandbox verification failed (${sandboxRes.buildPassed ? "tests" : "build"}, pass ${pass}/${MAX_QA_REPAIR_PASSES}): ${errorText.slice(0, 450)}`,
+      `Sandbox verification failed (${failedPhaseLabel}, pass ${pass}/${MAX_QA_REPAIR_PASSES}): ${errorText.slice(0, 450)}`,
       "warning"
     );
 
@@ -1345,7 +1352,7 @@ export async function runVerificationStep(projectId: string): Promise<{
       agentName: "QA Engineer",
       language: project.programmingLanguage,
       systemPrompt: qaPersona.systemPrompt,
-      initialPrompt: `The ${project.programmingLanguage} project failed automated verification in Sandbox (repair pass ${pass}/${MAX_QA_REPAIR_PASSES}).\n\nErrors:\n${errorText.slice(0, 6000)}\n\nLogs:\n${sandboxRes.logs.join("\n").slice(0, 3000)}${preloadedQaContext ? `\n\n## Pre-Loaded Error Files (with 1-based line numbers)\n${preloadedQaContext}` : ""}\n\nApply all required fixes via edit_file (or write_file for major rewrites) immediately without redundantly re-reading files already shown above. Do not delete legitimate tests.`,
+      initialPrompt: `The ${project.programmingLanguage} project failed automated verification in Sandbox (${failedPhaseLabel}, repair pass ${pass}/${MAX_QA_REPAIR_PASSES}).\n\nErrors:\n${errorText.slice(0, 6000)}\n\nLogs:\n${sandboxRes.logs.join("\n").slice(0, 3000)}${preloadedQaContext ? `\n\n## Pre-Loaded Error Files (with 1-based line numbers)\n${preloadedQaContext}` : ""}\n\nApply all required fixes via edit_file (or write_file for major rewrites) immediately without redundantly re-reading files already shown above. Do not delete legitimate tests.`,
       providerConfig: config,
       tier: qaPersona.tier,
       modelOverride: qaPersona.modelOverride,
@@ -1376,6 +1383,10 @@ export async function runVerificationStep(projectId: string): Promise<{
       sandboxRes.executed && sandboxRes.buildPassed && !sandboxRes.testsPassed
         ? `${sandboxRes.testSummary}${errorPreview}`
         : sandboxRes.testSummary,
+    smokeStatus: sandboxRes.smokeStatus,
+    smokeSummary: sandboxRes.smokeSummary,
+    smokeEndpoint: sandboxRes.smokeEndpoint,
+    smokeStatusCode: sandboxRes.smokeStatusCode,
   });
 
   await prisma.agentRun.update({
@@ -1387,7 +1398,7 @@ export async function runVerificationStep(projectId: string): Promise<{
     projectId,
     "QA Engineer",
     sandboxRes.executed
-      ? `Sandbox verification complete: Build=${scorecard.build.status.toUpperCase()}, Tests=${scorecard.tests.status.toUpperCase()}.`
+      ? `Sandbox verification complete: Build=${scorecard.build.status.toUpperCase()}, Tests=${scorecard.tests.status.toUpperCase()}, Smoke=${(scorecard.smoke?.status || "skipped").toUpperCase()}.`
       : "Static OWASP & quality verification scorecard updated.",
     scorecard.overallStatus === "fail" ? "warning" : "success"
   );
@@ -1771,6 +1782,10 @@ export async function runIterationStep(params: {
     buildSummary: sandboxRes.buildSummary,
     testStatus: !sandboxRes.executed ? "pending" : sandboxRes.testsPassed ? "pass" : "fail",
     testSummary: sandboxRes.testSummary,
+    smokeStatus: sandboxRes.smokeStatus,
+    smokeSummary: sandboxRes.smokeSummary,
+    smokeEndpoint: sandboxRes.smokeEndpoint,
+    smokeStatusCode: sandboxRes.smokeStatusCode,
   });
 
   await prisma.agentRun.update({

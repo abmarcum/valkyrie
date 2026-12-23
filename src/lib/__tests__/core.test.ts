@@ -35,6 +35,11 @@ import {
   buildDeterministicEnvExample,
   isClearlyHeadlessBackend,
 } from "../codegen/deterministic-generators";
+import {
+  detectSmokeStartCommand,
+  parseEnvExampleDefaults,
+  stripAnsi,
+} from "../delivery/sandbox";
 import { calculateLlmCost } from "../settings";
 import { extractGithubRepoPath } from "../delivery/github-api";
 import {
@@ -541,5 +546,44 @@ paths:
 
     expect(isClearlyHeadlessBackend("Build a multi-tenant invoicing REST API with PostgreSQL")).toBe(true);
     expect(isClearlyHeadlessBackend("Build a React dashboard portal with REST API")).toBe(false);
+  });
+
+  it("strips ANSI codes, detects HTTP smoke commands, and parses .env.example defaults", () => {
+    expect(stripAnsi("\x1b[31mFAIL\x1b[39m tests/api.test.ts")).toBe("FAIL tests/api.test.ts");
+
+    const tsStart = detectSmokeStartCommand("typescript", [
+      {
+        path: "package.json",
+        content: JSON.stringify({ scripts: { build: "tsc", start: "node dist/index.js" } }),
+      },
+      { path: "src/index.ts", content: "server.listen(process.env.PORT);" },
+    ]);
+    expect(tsStart).toContain("npm run start");
+
+    const pyStart = detectSmokeStartCommand("python", [
+      { path: "docintel/app.py", content: "from fastapi import FastAPI\napp = FastAPI()\n" },
+    ]);
+    expect(pyStart).toContain("uvicorn docintel.app:app");
+
+    const libStart = detectSmokeStartCommand("typescript", [
+      { path: "src/math.ts", content: "export const add = (a: number, b: number) => a + b;" },
+    ]);
+    expect(libStart).toBeNull();
+
+    const env = parseEnvExampleDefaults([
+      { path: ".env.example", content: "PORT=9999\nCUSTOM_FLAG=enabled\nEMPTY_KEY=\n" },
+    ]);
+    expect(env.PORT).toBe("38123");
+    expect(env.CUSTOM_FLAG).toBe("enabled");
+    expect(env.EMPTY_KEY).toBe("smoke-test-value");
+
+    const failCard = buildVerificationScorecard([], {
+      buildStatus: "pass",
+      testStatus: "pass",
+      smokeStatus: "fail",
+      smokeSummary: "HTTP smoke failed: Server crashed on startup",
+    });
+    expect(failCard.overallStatus).toBe("fail");
+    expect(failCard.smoke?.status).toBe("fail");
   });
 });
