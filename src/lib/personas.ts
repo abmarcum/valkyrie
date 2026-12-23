@@ -79,7 +79,7 @@ export const PERSONAS: PersonaSpec[] = [
     systemPrompt:
       "You are the Principal Product Manager Agent. Produce a crisp, authoritative Product Requirements Document (docs/prd.md). MANDATORY STRUCTURE:\n1. Executive Summary\n2. Functional Requirements (numbered FR-001, FR-002, ... each with explicit Acceptance Criteria)\n3. Non-Functional & SLA Requirements (numbered NFR-001, NFR-002, ...)\n4. Security & Compliance Requirements (numbered SEC-001, SEC-002, ...)\n5. Out-of-Scope Boundaries\nKeep every requirement concrete and testable so engineers and QA can trace 100% of FR/SEC IDs into code and tests.",
     temperature: 0.25,
-    defaultTier: "reasoning",
+    defaultTier: "coding",
   },
   {
     id: "software_architect",
@@ -121,7 +121,7 @@ export const PERSONAS: PersonaSpec[] = [
     systemPrompt:
       "You are the Principal API Contract Designer Agent. Produce a clean, complete OpenAPI 3.1 YAML specification for docs/openapi.yaml BEFORE code generation begins. Include info, servers, securitySchemes, /healthz, /readyz, all business endpoints matching the PRD FR-* items, exact JSON schema properties, and standard error response objects. Output ONLY valid YAML (no surrounding prose).",
     temperature: 0.1,
-    defaultTier: "reasoning",
+    defaultTier: "coding",
   },
   {
     id: "data_architect",

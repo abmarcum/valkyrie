@@ -35,10 +35,16 @@ import {
   checkProjectBudget,
   isRunCancelled,
   loadAllProjectFiles,
+  loadProjectFilesByPaths,
   recordBatchTokenUsage,
   recordTokenUsage,
   upsertProjectFile,
 } from "@/lib/codegen/workspace-store";
+import {
+  buildDeterministicDependabotYml,
+  buildDeterministicEnvExample,
+  isClearlyHeadlessBackend,
+} from "@/lib/codegen/deterministic-generators";
 import { runDbAgentLoop } from "@/lib/codegen/agent-loop";
 import { runSandboxVerification } from "@/lib/delivery/sandbox";
 import { pushFilesAndCreatePr } from "@/lib/delivery/github-api";
@@ -179,7 +185,9 @@ export async function runPlanningPrdStep(
     return { ok: false, autopilot: project.autopilot, budgetExceeded: true };
   }
 
-  const existingFiles = forceRestart ? [] : await loadAllProjectFiles(projectId);
+  const existingFiles = forceRestart
+    ? []
+    : await loadProjectFilesByPaths(projectId, ["docs/prd.md"]);
   const existingPrd = existingFiles.find((f) => f.path === "docs/prd.md")?.content;
   if (!forceRestart && existingPrd && existingPrd.trim().length > 100) {
     await appendRunLog(projectId, "Product Manager", "Reusing saved docs/prd.md from checkpoint.", "info", "PLANNING");
@@ -244,6 +252,7 @@ export async function runPlanningPrdStep(
   const pmPersona = buildPersonaSystemPrompt("product_manager", {
     override: overrides.get("product_manager"),
     orgPlaybook,
+    upgradeReasoning: isEaMode,
   });
   const prdRes = await callLlmText({
     config,
@@ -294,7 +303,11 @@ export async function runPlanningSpecsStep(
     return { ok: false, autopilot: project.autopilot, budgetExceeded: true };
   }
 
-  const existingFiles = await loadAllProjectFiles(projectId);
+  const existingFiles = await loadProjectFilesByPaths(projectId, [
+    "docs/prd.md",
+    "docs/adr/0001-enterprise-architecture.md",
+    "docs/architecture.md",
+  ]);
   const existingArch = existingFiles.find((f) => f.path === "docs/architecture.md")?.content;
   if (!forceRestart && existingArch && existingArch.trim().length > 100) {
     await appendRunLog(projectId, "Software Architect", "Reusing saved architecture & contract specs from checkpoint.", "info");
@@ -323,6 +336,7 @@ export async function runPlanningSpecsStep(
   const apiPersona = buildPersonaSystemPrompt("api_designer", {
     override: overrides.get("api_designer"),
     orgPlaybook,
+    upgradeReasoning: isEaMode,
   });
   const dataPersona = buildPersonaSystemPrompt("data_architect", {
     override: overrides.get("data_architect"),
@@ -367,6 +381,8 @@ export async function runPlanningSpecsStep(
     .filter(Boolean)
     .join("\n");
 
+  const skipUiCall = isClearlyHeadlessBackend(fullBrief);
+
   const [archRes, apiRes, dataRes, uiRes, secRes, eventRes, aiRes] = await Promise.all([
     callLlmText({
       config,
@@ -397,15 +413,17 @@ export async function runPlanningSpecsStep(
       tier: dataPersona.tier,
       modelOverride: dataPersona.modelOverride,
     }),
-    callLlmText({
-      config,
-      systemPrompt: uiPersona.systemPrompt,
-      cacheablePrefix: sharedContext,
-      userPrompt: "Assess UI requirements and produce docs/ui_ux.md (or '[NO_UI_REQUIRED]').",
-      temperature: uiPersona.temperature,
-      tier: uiPersona.tier,
-      modelOverride: uiPersona.modelOverride,
-    }),
+    skipUiCall
+      ? Promise.resolve(null)
+      : callLlmText({
+          config,
+          systemPrompt: uiPersona.systemPrompt,
+          cacheablePrefix: sharedContext,
+          userPrompt: "Assess UI requirements and produce docs/ui_ux.md (or '[NO_UI_REQUIRED]').",
+          temperature: uiPersona.temperature,
+          tier: uiPersona.tier,
+          modelOverride: uiPersona.modelOverride,
+        }),
     callLlmText({
       config,
       systemPrompt: secPersona.systemPrompt,
@@ -491,7 +509,16 @@ export async function runPlanningSpecsStep(
       })
     ),
     upsertProjectFile({ projectId, filePath: "docs/database.md", content: dataRes.text.trim() + "\n", agent: "Data Architect", reason: "Initial data architecture", role: "docs" }),
-    upsertProjectFile({ projectId, filePath: "docs/ui_ux.md", content: uiRes.text.trim() + "\n", agent: "UI/UX Designer", reason: "Initial UI/UX spec", role: "docs" }),
+    upsertProjectFile({
+      projectId,
+      filePath: "docs/ui_ux.md",
+      content: uiRes
+        ? uiRes.text.trim() + "\n"
+        : "[NO_UI_REQUIRED] Headless backend service detected; no graphical user interface required.\n",
+      agent: "UI/UX Designer",
+      reason: "Initial UI/UX spec",
+      role: "docs",
+    }),
     upsertProjectFile({ projectId, filePath: "docs/security_threat_model.md", content: secRes.text.trim() + "\n", agent: "Security Engineer", reason: "Initial threat model", role: "docs" }),
   ]);
 
@@ -525,7 +552,15 @@ export async function runPlanningContractStep(projectId: string): Promise<{
     return { ok: false, autopilot: project.autopilot, budgetExceeded: true, waveCount: 0, fileCount: 0 };
   }
 
-  const files = await loadAllProjectFiles(projectId);
+  const files = await loadProjectFilesByPaths(projectId, [
+    "docs/prd.md",
+    "docs/architecture.md",
+    "docs/openapi.yaml",
+    "docs/asyncapi.yaml",
+    "docs/database.md",
+    "docs/ui_ux.md",
+    "docs/security_threat_model.md",
+  ]);
   const { config, orgPlaybook, overrides } = await getRuntimeContext(project.modelOverrideJson);
   const archPersona = buildPersonaSystemPrompt("software_architect", {
     override: overrides.get("software_architect"),
@@ -738,8 +773,8 @@ export async function synthesizeWaveStep(params: {
 
   const generatedPaths: string[] = [];
 
-  for (let i = 0; i < waveFiles.length; i += 3) {
-    const batch = waveFiles.slice(i, i + 3);
+  for (let i = 0; i < waveFiles.length; i += 5) {
+    const batch = waveFiles.slice(i, i + 5);
     const results = await Promise.all(
       batch.map(async (spec) => {
         const specialistId = selectPersonaForFileRole(spec.role);
@@ -884,6 +919,25 @@ export async function runCodeReviewAndComplianceStep(projectId: string): Promise
   );
 
   let files = await loadAllProjectFiles(projectId);
+
+  // Zero-token deterministic .env.example sync BEFORE quality gates so env issues never burn reviewer LLM turns
+  const preEnvAudit = auditEnvVars(files);
+  if (preEnvAudit.undocumentedVars.length > 0 || !files.some((f) => f.path === ".env.example")) {
+    const existingEnv = files.find((f) => f.path === ".env.example")?.content;
+    const synced = buildDeterministicEnvExample(preEnvAudit.detectedVars, existingEnv);
+    if (synced.addedVars.length > 0) {
+      await upsertProjectFile({
+        projectId,
+        filePath: ".env.example",
+        content: synced.content,
+        agent: "Principal Code Reviewer",
+        reason: `Auto-documented ${synced.addedVars.length} detected env var(s)`,
+        role: "config",
+      });
+      files = await loadAllProjectFiles(projectId);
+    }
+  }
+
   let quality = runAllQualityGates(files, project.programmingLanguage);
 
   if (reviewerCfg.enabled && (quality.findings.length > 0 || quality.traceability.missingIds.length > 0)) {
@@ -898,6 +952,18 @@ export async function runCodeReviewAndComplianceStep(projectId: string): Promise
           ? `\nPRD requirement IDs with missing references: ${quality.traceability.missingIds.join(", ")}`
           : "";
 
+      // Pre-inject up to 4 offending files directly into the prompt to eliminate list_files/read_file round-trips
+      const targetFilePaths = Array.from(
+        new Set(quality.findings.map((f) => f.file).filter((fp) => fp && fp !== ".env.example"))
+      ).slice(0, 4);
+      const preloadedContext = targetFilePaths
+        .map((fp) => {
+          const match = files.find((f) => f.path === fp);
+          return match ? `=== ${match.path} ===\n${match.content.slice(0, 6000)}` : "";
+        })
+        .filter(Boolean)
+        .join("\n\n");
+
       await appendRunLog(
         projectId,
         "Principal Code Reviewer",
@@ -910,12 +976,12 @@ export async function runCodeReviewAndComplianceStep(projectId: string): Promise
         agentName: "Principal Code Reviewer",
         language: project.programmingLanguage,
         systemPrompt: reviewerCfg.systemPrompt,
-        initialPrompt: `Resolve all static quality findings below using read_file, edit_file (or write_file for .env.example), and verify with run_quality_gates:\n\n${findingLines || "(No static findings; address missing PRD traceability)"}${missingNote}`,
+        initialPrompt: `Resolve all static quality findings below using edit_file (only call read_file if a file is not already shown below), then verify with run_quality_gates:\n\n${findingLines || "(No static findings; address missing PRD traceability)"}${missingNote}${preloadedContext ? `\n\n## Pre-Loaded Target Files\n${preloadedContext}` : ""}`,
         providerConfig: config,
         tier: reviewerCfg.tier,
         modelOverride: reviewerCfg.modelOverride,
         temperature: reviewerCfg.temperature,
-        maxTurns: 6,
+        maxTurns: 5,
       });
 
       files = await loadAllProjectFiles(projectId);
@@ -1010,20 +1076,37 @@ export async function runCodeReviewAndComplianceStep(projectId: string): Promise
           ? "src/test/java/com/valkyrie/RedTeamSecurityTests.java"
           : "tests/security/red_team_security.test.ts";
 
+  const isFullEnterprise =
+    project.projectScope !== "small" ||
+    project.inputMode === "enterprise_architecture" ||
+    frameworks.length > 0;
+
+  // Always generate deterministic .github/dependabot.yml at zero LLM token cost
+  if (supplyCfg.enabled) {
+    await upsertProjectFile({
+      projectId,
+      filePath: ".github/dependabot.yml",
+      content: buildDeterministicDependabotYml(project.programmingLanguage),
+      agent: "Supply-Chain & SBOM Auditor",
+      reason: "Automated dependency update schedule",
+      role: "infra",
+    });
+  }
+
   const reviewBudget = await checkProjectBudget(projectId);
   if (reviewBudget.allowed) {
     const [supplyRes, redTeamRes, a11yRes] = await Promise.all([
-      supplyCfg.enabled
+      supplyCfg.enabled && isFullEnterprise
         ? callLlmText({
             config,
             systemPrompt: supplyCfg.systemPrompt,
-            userPrompt: `Audit dependency manifests for '${project.name}' (${project.programmingLanguage}) and output:\n## .github/dependabot.yml\n## docs/sbom_policy.md\n\nManifests:\n${manifests.slice(0, 6000)}`,
+            userPrompt: `Audit dependency manifests for '${project.name}' (${project.programmingLanguage}) and output:\n## docs/sbom_policy.md\n\nManifests:\n${manifests.slice(0, 6000)}`,
             temperature: supplyCfg.temperature,
             tier: supplyCfg.tier,
             modelOverride: supplyCfg.modelOverride,
           })
         : Promise.resolve(null),
-      redTeamCfg.enabled
+      redTeamCfg.enabled && isFullEnterprise
         ? callLlmText({
             config,
             systemPrompt: redTeamCfg.systemPrompt,
@@ -1143,17 +1226,26 @@ export async function runSecurityAuditStep(projectId: string): Promise<{
       orgPlaybook,
     });
 
+    const secTargetPaths = Array.from(new Set(findings.map((f) => f.file))).slice(0, 4);
+    const secPreloaded = secTargetPaths
+      .map((fp) => {
+        const match = files.find((f) => f.path === fp);
+        return match ? `=== ${match.path} ===\n${match.content.slice(0, 6000)}` : "";
+      })
+      .filter(Boolean)
+      .join("\n\n");
+
     await runDbAgentLoop({
       projectId,
       agentName: "Security Architect",
       language,
       systemPrompt: secArch.systemPrompt,
-      initialPrompt: `Remediate all of the following OWASP static security findings using read_file and edit_file, then call run_security_scan to confirm zero findings remain:\n\n${summary}`,
+      initialPrompt: `Remediate all of the following OWASP static security findings using edit_file (only call read_file if a file is not shown below), then call run_security_scan to confirm zero findings remain:\n\n${summary}${secPreloaded ? `\n\n## Pre-Loaded Target Files\n${secPreloaded}` : ""}`,
       providerConfig: config,
       tier: secArch.tier,
       modelOverride: secArch.modelOverride,
       temperature: secArch.temperature,
-      maxTurns: 6,
+      maxTurns: 5,
     });
 
     files = await loadAllProjectFiles(projectId);
@@ -1333,23 +1425,48 @@ export async function generateSreAndDocsStep(projectId: string): Promise<void> {
   });
 
   const dbDocText = files.find((f) => f.path === "docs/database.md")?.content || "";
+  const eaInput = parseEaInput(project.architectureInputJson);
+  const isFullDelivery =
+    project.projectScope !== "small" ||
+    project.inputMode === "enterprise_architecture" ||
+    Boolean(eaInput?.complianceFrameworks && eaInput.complianceFrameworks.length > 0);
   const needsMigrations =
     migPersona.enabled && project.dbPlatform !== "none" && !dbDocText.includes("[NO_DATABASE_REQUIRED]");
   const needsPerf = perfPersona.enabled && project.projectScope !== "small";
+
+  // Ensure deterministic .env.example is always up to date at $0 token cost
+  const syncedEnv = buildDeterministicEnvExample(
+    envAudit.detectedVars,
+    files.find((f) => f.path === ".env.example")?.content
+  );
+  await upsertProjectFile({
+    projectId,
+    filePath: ".env.example",
+    content: syncedEnv.content,
+    agent: "Technical Writer",
+    reason: "Deterministic environment variable template",
+    role: "config",
+  });
+
+  // Share one cacheablePrefix across all delivery personas for 90% prompt-cache read hits
+  const sharedDeliveryPrefix = [
+    `# Project: ${project.name} (${project.programmingLanguage}, cloud: ${project.deployTarget}, db: ${project.dbPlatform}, scope: ${project.projectScope})`,
+    `## Workspace Files\n${fileListSummary}`,
+    `## Detected Environment Variables\n${envListText}`,
+    prd ? `## PRD Excerpt\n${prd}` : "",
+    arch ? `## Architecture Excerpt\n${arch}` : "",
+    openApi ? `## OpenAPI 3.1 Contract\n${openApi}` : "",
+    manifestAndHandlerContext ? `## Real Manifests & Handler Signatures\n${manifestAndHandlerContext.slice(0, 8000)}` : "",
+  ]
+    .filter(Boolean)
+    .join("\n\n");
 
   const [sreRes, obsRes, docsRes, perfRes, migRes, runbookRes] = await Promise.all([
     callLlmText({
       config,
       systemPrompt: srePersona.systemPrompt,
-      userPrompt: `Generate complete Infrastructure as Code and CI manifests for '${project.name}' (${project.programmingLanguage}, cloud: ${project.deployTarget}, db: ${project.dbPlatform}).
-
-Workspace files:
-${fileListSummary}
-
-Detected Environment Variables: ${envListText}
-
-Real Manifests & Entrypoint Signatures:
-${manifestAndHandlerContext.slice(0, 9000)}
+      cacheablePrefix: sharedDeliveryPrefix,
+      userPrompt: `Generate complete Infrastructure as Code and CI manifests for '${project.name}'.
 
 Output EXACTLY these 6 files separated by '## <path>' headers:
 ## Dockerfile
@@ -1362,14 +1479,12 @@ Output EXACTLY these 6 files separated by '## <path>' headers:
       tier: srePersona.tier,
       modelOverride: srePersona.modelOverride,
     }),
-    obsPersona.enabled
+    obsPersona.enabled && isFullDelivery
       ? callLlmText({
           config,
           systemPrompt: obsPersona.systemPrompt,
-          userPrompt: `Generate SLO alerting rules and an itemized Cloud FinOps estimate for '${project.name}' (${project.programmingLanguage}, cloud: ${project.deployTarget}, db: ${project.dbPlatform}, scope: ${project.projectScope}).
-
-Architecture excerpt:
-${arch}
+          cacheablePrefix: sharedDeliveryPrefix,
+          userPrompt: `Generate SLO alerting rules and an itemized Cloud FinOps estimate for '${project.name}'.
 
 Output EXACTLY these 2 files separated by '## <path>' headers:
 ## deploy/observability/alerts.yml
@@ -1382,27 +1497,12 @@ Output EXACTLY these 2 files separated by '## <path>' headers:
     callLlmText({
       config,
       systemPrompt: writerPersona.systemPrompt,
-      userPrompt: `Generate complete, accurate documentation and .env.example for '${project.name}' (${project.programmingLanguage}, cloud: ${project.deployTarget}, db: ${project.dbPlatform}).
+      cacheablePrefix: sharedDeliveryPrefix,
+      userPrompt: `Generate accurate, code-grounded documentation for '${project.name}' covering all detected environment variables (${envListText}).
 
-PRD excerpt:
-${prd}
-
-OpenAPI 3.1 Contract:
-${openApi}
-
-Detected Environment Variables (MUST ALL be documented in .env.example and README.md):
-${envListText}
-
-Real Manifests & Handler Signatures:
-${manifestAndHandlerContext.slice(0, 7000)}
-
-Workspace files:
-${fileListSummary}
-
-Output EXACTLY these 3 files separated by '## <path>' headers:
+Output EXACTLY these 2 files separated by '## <path>' headers:
 ## README.md
-## docs/api.md
-## .env.example`,
+## docs/api.md`,
       temperature: writerPersona.temperature,
       tier: writerPersona.tier,
       modelOverride: writerPersona.modelOverride,
@@ -1411,7 +1511,12 @@ Output EXACTLY these 3 files separated by '## <path>' headers:
       ? callLlmText({
           config,
           systemPrompt: perfPersona.systemPrompt,
-          userPrompt: `Generate k6 load tests and performance tuning notes for '${project.name}' based on OpenAPI:\n${openApi.slice(0, 3500)}\n\nOutput:\n## tests/load/k6-smoke.js\n## docs/performance_plan.md`,
+          cacheablePrefix: sharedDeliveryPrefix,
+          userPrompt: `Generate k6 load tests and performance tuning notes for '${project.name}'.
+
+Output:
+## tests/load/k6-smoke.js
+## docs/performance_plan.md`,
           temperature: perfPersona.temperature,
           tier: perfPersona.tier,
           modelOverride: perfPersona.modelOverride,
@@ -1421,17 +1526,19 @@ Output EXACTLY these 3 files separated by '## <path>' headers:
       ? callLlmText({
           config,
           systemPrompt: migPersona.systemPrompt,
+          cacheablePrefix: sharedDeliveryPrefix,
           userPrompt: `Generate zero-downtime up/down SQL migrations and rollout guide for '${project.name}' (${project.dbPlatform}) matching docs/database.md:\n${dbDocText.slice(0, 4500)}\n\nOutput:\n## migrations/0001_init.up.sql\n## migrations/0001_init.down.sql\n## docs/migration_plan.md`,
           temperature: migPersona.temperature,
           tier: migPersona.tier,
           modelOverride: migPersona.modelOverride,
         })
       : Promise.resolve(null),
-    runbookPersona.enabled
+    runbookPersona.enabled && isFullDelivery
       ? callLlmText({
           config,
           systemPrompt: runbookPersona.systemPrompt,
-          userPrompt: `Generate an operational incident response runbook (docs/runbooks/incident-response.md) for '${project.name}' (${project.programmingLanguage}, cloud: ${project.deployTarget}, db: ${project.dbPlatform}) covering rollback, DB recovery, secret rotation, and alert triage.`,
+          cacheablePrefix: sharedDeliveryPrefix,
+          userPrompt: `Generate an operational incident response runbook (docs/runbooks/incident-response.md) for '${project.name}' covering rollback, DB recovery, secret rotation, and alert triage.`,
           temperature: runbookPersona.temperature,
           tier: runbookPersona.tier,
           modelOverride: runbookPersona.modelOverride,
