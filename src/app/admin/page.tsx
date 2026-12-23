@@ -380,11 +380,9 @@ export default function AdminPage() {
 
       <main className="max-w-7xl mx-auto px-5 sm:px-6 py-8 space-y-6">
         <div>
-          <h1 className="text-2xl sm:text-3xl font-semibold tracking-[-0.03em]">
-            Admin &amp; Enterprise Governance
-          </h1>
+          <h1 className="text-2xl sm:text-3xl font-semibold tracking-[-0.03em]">Admin</h1>
           <p className="text-sm text-[#6E6E73] mt-0.5">
-            AES-256-GCM encrypted provider vault, Vercel Sandbox verification, multi-tenant budgets, and RBAC.
+            Models, credentials, personas, and team governance.
           </p>
         </div>
 
@@ -415,13 +413,13 @@ export default function AdminPage() {
         >
           <div className="flex flex-wrap items-center justify-between gap-2">
             <div>
-              <h2 className="text-base font-semibold">LLM Provider Vault &amp; Verification</h2>
+              <h2 className="text-base font-semibold">Provider Vault</h2>
               <p className="text-xs text-[#6E6E73]">
-                Stored in PostgreSQL with AES-256-GCM encryption ({keysEncrypted ? "Active" : "Plaintext"}).
+                Encrypted at rest ({keysEncrypted ? "Active" : "Plaintext"}).
               </p>
             </div>
             <span className="px-2.5 py-1 rounded-full text-[11px] font-semibold bg-emerald-50 text-emerald-700 border border-emerald-200/80">
-              AES-256-GCM Vault
+              Encrypted Vault
             </span>
           </div>
 
@@ -545,6 +543,8 @@ export default function AdminPage() {
               <label className="block text-xs font-medium text-[#6E6E73] mb-1">Anthropic API Key</label>
               <input
                 type="password"
+                autoComplete="new-password"
+                data-1p-ignore
                 value={anthropicApiKey}
                 onChange={(e) => setAnthropicApiKey(e.target.value)}
                 placeholder="sk-ant-..."
@@ -555,6 +555,8 @@ export default function AdminPage() {
               <label className="block text-xs font-medium text-[#6E6E73] mb-1">Google Gemini API Key</label>
               <input
                 type="password"
+                autoComplete="new-password"
+                data-1p-ignore
                 value={googleApiKey}
                 onChange={(e) => setGoogleApiKey(e.target.value)}
                 placeholder="AIza..."
@@ -565,6 +567,8 @@ export default function AdminPage() {
               <label className="block text-xs font-medium text-[#6E6E73] mb-1">OpenAI API Key</label>
               <input
                 type="password"
+                autoComplete="new-password"
+                data-1p-ignore
                 value={openaiApiKey}
                 onChange={(e) => setOpenaiApiKey(e.target.value)}
                 placeholder="sk-..."
@@ -573,10 +577,12 @@ export default function AdminPage() {
             </div>
             <div>
               <label className="block text-xs font-medium text-[#6E6E73] mb-1">
-                GitHub PAT (Repo &amp; PR Delivery)
+                GitHub PAT
               </label>
               <input
                 type="password"
+                autoComplete="new-password"
+                data-1p-ignore
                 value={githubToken}
                 onChange={(e) => setGithubToken(e.target.value)}
                 placeholder="ghp_... or github_pat_..."
@@ -585,31 +591,35 @@ export default function AdminPage() {
             </div>
             <div>
               <label className="block text-xs font-medium text-[#6E6E73] mb-1">
-                GitHub Webhook Secret (for /api/webhooks/github Auto-Fix)
+                GitHub Webhook Secret
               </label>
               <input
                 type="password"
+                autoComplete="new-password"
+                data-1p-ignore
                 value={githubWebhookSecret}
                 onChange={(e) => setGithubWebhookSecret(e.target.value)}
-                placeholder="HMAC-SHA256 webhook secret"
+                placeholder="HMAC-SHA256 secret"
                 className="w-full bg-white border border-[#D2D2D7] rounded-xl px-3.5 py-2.5 text-xs font-mono"
               />
             </div>
             <div>
               <label className="block text-xs font-medium text-[#6E6E73] mb-1">
-                Vercel Deploy Token (One-Click Live Previews)
+                Deploy Token
               </label>
               <input
                 type="password"
+                autoComplete="new-password"
+                data-1p-ignore
                 value={vercelDeployToken}
                 onChange={(e) => setVercelDeployToken(e.target.value)}
-                placeholder="Vercel API token"
+                placeholder="API token for preview deploys"
                 className="w-full bg-white border border-[#D2D2D7] rounded-xl px-3.5 py-2.5 text-xs font-mono"
               />
             </div>
             <div>
               <label className="block text-xs font-medium text-[#6E6E73] mb-1">
-                Vercel Team ID (Optional)
+                Team ID (Optional)
               </label>
               <input
                 type="text"
@@ -631,10 +641,10 @@ export default function AdminPage() {
               />
               <div>
                 <div className="text-xs font-semibold text-[#1D1D1F]">
-                  Enable Vercel Sandbox Live Verification (@vercel/sandbox)
+                  Sandbox Build &amp; Test Verification
                 </div>
                 <div className="text-[11px] text-[#6E6E73]">
-                  Runs isolated Firecracker microVM build &amp; test checks automatically.
+                  Run isolated microVM build and test checks automatically.
                 </div>
               </div>
             </label>
@@ -648,10 +658,10 @@ export default function AdminPage() {
               />
               <div>
                 <div className="text-xs font-semibold text-[#1D1D1F]">
-                  Two-Person PR Gate for Regulated Apps (HIPAA / PCI-DSS / FedRAMP)
+                  Two-Person PR Gate (HIPAA / PCI-DSS / FedRAMP)
                 </div>
                 <div className="text-[11px] text-[#6E6E73]">
-                  Requires peer approval before pushing regulated enterprise apps to GitHub PRs.
+                  Require peer approval before pushing regulated apps.
                 </div>
               </div>
             </label>
@@ -659,13 +669,13 @@ export default function AdminPage() {
 
           <div>
             <label className="block text-xs font-medium text-[#6E6E73] mb-1">
-              Organization Engineering Playbook (Injected into All Personas)
+              Engineering Playbook
             </label>
             <textarea
               rows={3}
               value={orgPlaybook}
               onChange={(e) => setOrgPlaybook(e.target.value)}
-              placeholder="e.g. Always use OpenTelemetry tracing, prefer Zod for TS validation, log JSON with trace_id, forbid raw SQL string concatenation, use Terraform AWS provider ~> 5.0..."
+              placeholder="Shared standards injected into all agents (logging, auth, telemetry, IaC)…"
               className="w-full bg-[#FAFAFC] border border-[#D2D2D7] rounded-2xl px-3.5 py-2.5 text-xs focus:outline-none focus:bg-white focus:border-[#0071E3]"
             />
           </div>
@@ -675,7 +685,7 @@ export default function AdminPage() {
             disabled={savingSettings}
             className="px-6 py-2.5 rounded-full bg-[#0071E3] hover:bg-[#0077ED] text-white text-xs font-semibold disabled:opacity-50 cursor-pointer"
           >
-            {savingSettings ? "Encrypting & Saving…" : "Save Vault & Playbook Settings"}
+            {savingSettings ? "Saving…" : "Save Settings"}
           </button>
         </form>
 
@@ -684,10 +694,10 @@ export default function AdminPage() {
           <section className="bg-white border border-black/[0.06] rounded-3xl p-6 shadow-[0_2px_16px_rgba(0,0,0,0.04)] space-y-5">
             <div>
               <h2 className="text-base font-semibold">
-                Agent Personas &amp; Specialist Tuning ({personas.length} Agents)
+                Agent Personas ({personas.length})
               </h2>
               <p className="text-xs text-[#6E6E73] mt-0.5">
-                Customize temperature, model tier, enablement, and domain instructions for each individual agent.
+                Configure model tier, overrides, and custom instructions per agent.
               </p>
             </div>
 
@@ -821,10 +831,10 @@ export default function AdminPage() {
           <section className="bg-white border border-black/[0.06] rounded-3xl p-6 shadow-[0_2px_16px_rgba(0,0,0,0.04)] space-y-4">
             <div>
               <h2 className="text-base font-semibold">
-                Enterprise Knowledge Base &amp; Golden Templates ({knowledgeDocs.length})
+                Knowledge Base ({knowledgeDocs.length})
               </h2>
               <p className="text-xs text-[#6E6E73]">
-                Internal SDKs, RFCs, Terraform modules, and Golden Templates auto-retrieved during Planning.
+                Templates, SDKs, and RFCs automatically referenced during planning.
               </p>
             </div>
             <form onSubmit={handleAddKnowledgeDoc} className="space-y-2.5">
@@ -897,10 +907,9 @@ export default function AdminPage() {
 
           <section className="bg-white border border-black/[0.06] rounded-3xl p-6 shadow-[0_2px_16px_rgba(0,0,0,0.04)] space-y-4">
             <div>
-              <h2 className="text-base font-semibold">CLI &amp; CI API Tokens</h2>
+              <h2 className="text-base font-semibold">API Tokens</h2>
               <p className="text-xs text-[#6E6E73]">
-                Issue revocable <code className="font-mono">vk_live_...</code> Bearer tokens for CI pipelines
-                and headless automation.
+                Revocable <code className="font-mono">vk_live_...</code> tokens for CLI and CI.
               </p>
             </div>
             <form onSubmit={handleCreateToken} className="flex gap-2">
@@ -956,9 +965,9 @@ export default function AdminPage() {
           </section>
         </div>
 
-        {/* Immutable Enterprise Audit Log */}
+        {/* Audit Log */}
         <section className="bg-white border border-black/[0.06] rounded-3xl p-6 shadow-[0_2px_16px_rgba(0,0,0,0.04)] space-y-3">
-          <h2 className="text-base font-semibold">Immutable Enterprise Audit Log ({auditLogs.length})</h2>
+          <h2 className="text-base font-semibold">Audit Log ({auditLogs.length})</h2>
           <div className="overflow-x-auto max-h-72 overflow-y-auto custom-scrollbar">
             <table className="w-full text-left text-xs">
               <thead className="text-[11px] text-[#86868B] uppercase border-b border-black/[0.06]">
@@ -992,7 +1001,7 @@ export default function AdminPage() {
         {/* Tenants & Users */}
         <div className="grid grid-cols-1 lg:grid-cols-2 gap-6">
           <section className="bg-white border border-black/[0.06] rounded-3xl p-6 shadow-[0_2px_16px_rgba(0,0,0,0.04)] space-y-4">
-            <h2 className="text-base font-semibold">Tenants &amp; Monthly USD Budgets</h2>
+            <h2 className="text-base font-semibold">Tenants &amp; Budgets</h2>
             <form onSubmit={handleCreateTenant} className="flex gap-2">
               <input
                 type="text"

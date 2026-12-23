@@ -284,8 +284,8 @@ export default function DashboardPage() {
       <ConfirmDialog
         open={Boolean(pendingDelete)}
         title={`Delete "${pendingDelete?.name || ""}"?`}
-        description="This permanently removes the project, all generated files, diffs, and run telemetry from PostgreSQL."
-        confirmLabel="Delete Project"
+        description="This permanently removes the project and all generated files."
+        confirmLabel="Delete"
         destructive
         busy={deleting}
         onConfirm={confirmDelete}
@@ -298,10 +298,10 @@ export default function DashboardPage() {
           <div className="flex items-center justify-between">
             <div>
               <h1 className="text-2xl sm:text-3xl font-semibold tracking-[-0.03em]">
-                Enterprise Application Studio
+                Studio
               </h1>
               <p className="text-sm text-[#6E6E73] mt-0.5">
-                Generate production applications from a one-shot prompt or full Enterprise Architecture spec.
+                Build from a prompt, architecture spec, or GitHub repo.
               </p>
             </div>
           </div>
@@ -336,9 +336,9 @@ export default function DashboardPage() {
             {/* Segmented Mode Switcher */}
             <div className="grid grid-cols-3 bg-[#F5F5F7] p-1 rounded-2xl border border-black/[0.05]">
               {[
-                { id: "prompt", label: "One-Shot Prompt" },
-                { id: "enterprise_architecture", label: "Enterprise Architecture" },
-                { id: "import", label: "Import GitHub Repo" },
+                { id: "prompt", label: "Prompt" },
+                { id: "enterprise_architecture", label: "Architecture" },
+                { id: "import", label: "Import Repo" },
               ].map((tab) => (
                 <button
                   key={tab.id}
@@ -392,7 +392,7 @@ export default function DashboardPage() {
               {inputMode === "import" ? (
                 <div>
                   <label className="block text-xs font-medium text-[#6E6E73] mb-1.5">
-                    GitHub Repository HTTPS URL *
+                    GitHub Repository URL *
                   </label>
                   <input
                     type="url"
@@ -402,17 +402,12 @@ export default function DashboardPage() {
                     className="w-full bg-white border border-[#D2D2D7] rounded-xl px-3.5 py-2.5 text-sm focus:outline-none focus:border-[#0071E3] focus:ring-4 focus:ring-[#0071E3]/15"
                     required
                   />
-                  <p className="text-[11px] text-[#86868B] mt-1.5">
-                    Imported directly via GitHub REST Trees &amp; Blobs API (no local git binary required).
-                  </p>
                 </div>
               ) : (
                 <>
                   <div>
                     <label className="block text-xs font-medium text-[#6E6E73] mb-1.5">
-                      {inputMode === "enterprise_architecture"
-                        ? "Executive Summary & Additional Instructions"
-                        : "Application Prompt *"}
+                      {inputMode === "enterprise_architecture" ? "Summary" : "Prompt *"}
                     </label>
                     <textarea
                       rows={4}
@@ -420,8 +415,8 @@ export default function DashboardPage() {
                       onChange={(e) => setDescription(e.target.value)}
                       placeholder={
                         inputMode === "enterprise_architecture"
-                          ? "Describe the business goals, workflows, or specific endpoints to prioritize alongside the Enterprise Architecture canvas below..."
-                          : "Describe the enterprise application you want Valkyrie to architect, build, audit, and document..."
+                          ? "Describe goals, workflows, or priority endpoints…"
+                          : "Describe the application to build…"
                       }
                       className="w-full bg-white border border-[#D2D2D7] rounded-xl px-3.5 py-2.5 text-sm focus:outline-none focus:border-[#0071E3] focus:ring-4 focus:ring-[#0071E3]/15"
                     />
@@ -561,7 +556,7 @@ export default function DashboardPage() {
                   <div>
                     <div className="flex items-center justify-between mb-1.5">
                       <label className="text-xs font-medium text-[#6E6E73]">
-                        Attach Architecture Specs (PDF, Markdown, OpenAPI YAML/JSON, Mermaid, SQL)
+                        Attach Specs (PDF, MD, YAML, JSON, SQL)
                       </label>
                       <button
                         type="button"
@@ -678,7 +673,7 @@ export default function DashboardPage() {
                 <div className="space-y-3">
                   <div>
                     <label className="block text-[11px] font-medium text-[#6E6E73] mb-1">
-                      Optional GitHub Target Repo (for automated PR delivery)
+                      GitHub Repo (optional)
                     </label>
                     <input
                       type="url"
@@ -698,11 +693,10 @@ export default function DashboardPage() {
                     />
                     <div>
                       <div className="text-xs font-semibold text-[#1D1D1F]">
-                        One-Shot Autopilot Mode (Skip Spec Approval Pause)
+                        Autopilot Mode
                       </div>
                       <div className="text-[11px] text-[#6E6E73]">
-                        When unchecked, Valkyrie pauses durably at zero cost after Planning &amp; OpenAPI
-                        synthesis so you can inspect or revise specs before code generation.
+                        Skip the spec approval pause and generate end-to-end automatically.
                       </div>
                     </div>
                   </label>
@@ -715,10 +709,10 @@ export default function DashboardPage() {
                 className="w-full py-3.5 rounded-full bg-[#0071E3] hover:bg-[#0077ED] text-white text-sm font-medium shadow-xs transition-all disabled:opacity-50 cursor-pointer"
               >
                 {submitting
-                  ? "Launching Durable Workflow…"
+                  ? "Starting…"
                   : inputMode === "import"
-                    ? "Import & Index Repository"
-                    : "Synthesize Enterprise Application"}
+                    ? "Import Repository"
+                    : "Create Application"}
               </button>
             </form>
           </section>

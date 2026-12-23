@@ -92,9 +92,9 @@ export default function LoginPage() {
               alt="Valkyrie"
               className="w-12 h-12 rounded-2xl object-cover mx-auto mb-3 shadow-xs ring-1 ring-black/[0.08]"
             />
-            <h1 className="text-3xl font-semibold tracking-[-0.03em]">Welcome to Valkyrie</h1>
+            <h1 className="text-3xl font-semibold tracking-[-0.03em]">Sign in to Valkyrie</h1>
             <p className="text-sm text-[#6E6E73]">
-              Sign in to generate and manage enterprise applications.
+              Access your workspaces and projects.
             </p>
           </div>
 
@@ -134,7 +134,7 @@ export default function LoginPage() {
           <form onSubmit={handleSubmit} className="space-y-4">
             <div>
               <label className="block text-xs font-medium text-[#6E6E73] mb-1.5">
-                {authMode === "quick" ? "Username (use 'admin' for full vault access)" : "Email or Username"}
+                {authMode === "quick" ? "Username" : "Email or Username"}
               </label>
               <input
                 type="text"
@@ -181,16 +181,14 @@ export default function LoginPage() {
                 href="/api/auth/oidc/login"
                 className="w-full flex items-center justify-center py-3 rounded-full bg-[#1D1D1F] hover:bg-black text-white text-xs font-semibold transition-all"
               >
-                Sign in with Enterprise OIDC SSO
+                Continue with SSO
               </a>
             </div>
           )}
 
           {authMode === "quick" && (
             <p className="text-[11px] text-[#86868B] text-center leading-relaxed">
-              Quick Start is enabled for rapid onboarding. Set{" "}
-              <code className="font-mono">ENABLE_QUICK_LOGIN=false</code> in Vercel env vars to enforce
-              password-only enterprise access.
+              Use <code className="font-mono">admin</code> for full settings access.
             </p>
           )}
         </div>

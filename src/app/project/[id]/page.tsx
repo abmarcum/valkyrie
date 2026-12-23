@@ -6,9 +6,12 @@ import { AppHeader, type HeaderUser } from "@/components/AppHeader";
 import { ToastStack, useToast } from "@/components/AppleFeedback";
 import {
   VerificationScorecard,
+  type ScorecardPhaseId,
   type VerificationScorecardData,
 } from "@/components/VerificationScorecard";
 import { DiffViewer, type FileDiffRecord } from "@/components/DiffViewer";
+import { CodeViewer } from "@/components/CodeViewer";
+import { MarkupPreview, isPreviewableMarkup } from "@/components/MarkupPreview";
 import { MermaidDiagramGallery } from "@/components/MermaidDiagram";
 import { OpenApiExplorer } from "@/components/OpenApiExplorer";
 import { DagContractEditor, type EditableContractFile } from "@/components/DagContractEditor";
@@ -105,7 +108,7 @@ export default function ProjectRunPage() {
   // File / Editor / Diff state
   const [selectedPath, setSelectedPath] = useState<string>("");
   const [fileContent, setFileContent] = useState<string>("");
-  const [editorMode, setEditorMode] = useState<"view" | "edit" | "diffs">("view");
+  const [editorMode, setEditorMode] = useState<"preview" | "view" | "edit" | "diffs">("view");
   const [draftContent, setDraftContent] = useState<string>("");
   const [fileDiffs, setFileDiffs] = useState<FileDiffRecord[]>([]);
   const [savingFile, setSavingFile] = useState(false);
@@ -120,6 +123,7 @@ export default function ProjectRunPage() {
   const [iterateInstruction, setIterateInstruction] = useState("");
   const [iteratePr, setIteratePr] = useState(false);
   const [verifying, setVerifying] = useState(false);
+  const [runningPhase, setRunningPhase] = useState<ScorecardPhaseId | null>(null);
   const [deployingPreview, setDeployingPreview] = useState(false);
   const [repoUrlInput, setRepoUrlInput] = useState("");
   const repoUrlInitializedRef = useRef(false);
@@ -140,7 +144,14 @@ export default function ProjectRunPage() {
         repoUrlInitializedRef.current = true;
         setRepoUrlInput(data.vcsRepoUrl);
       }
-      setSelectedPath((prev) => prev || data.files[0]?.path || "");
+      setSelectedPath((prev) => {
+        if (prev) return prev;
+        const first = data.files[0]?.path || "";
+        if (first && isPreviewableMarkup(first)) {
+          setEditorMode("preview");
+        }
+        return first;
+      });
     }
   }, [projectId, router]);
 
@@ -345,13 +356,42 @@ export default function ProjectRunPage() {
       const res = await fetch(`/api/projects/${projectId}/verify`, { method: "POST" });
       const data = await res.json();
       if (res.ok) {
-        toast("Verification & quality scorecard updated.", "success");
+        toast("Scorecard updated.", "success");
         await fetchRun();
       } else {
         toast(data.error || "Verification failed.", "error");
       }
     } finally {
       setVerifying(false);
+    }
+  };
+
+  const handleRunPhase = async (
+    phase: ScorecardPhaseId,
+    mode: "single" | "continue",
+    forceRestart: boolean = false
+  ) => {
+    setRunningPhase(phase);
+    try {
+      const res = await fetch(`/api/projects/${projectId}/phase`, {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ phase, mode, forceRestart }),
+      });
+      const data = await res.json();
+      if (res.ok) {
+        toast(
+          mode === "continue"
+            ? `Continuing pipeline from ${phase.toLowerCase()}…`
+            : `Running ${phase.toLowerCase()} phase…`,
+          "success"
+        );
+        await fetchRun();
+      } else {
+        toast(data.error || "Failed to start phase.", "error");
+      }
+    } finally {
+      setRunningPhase(null);
     }
   };
 
@@ -477,7 +517,7 @@ export default function ProjectRunPage() {
                   onClick={handleDeployPreview}
                   className="px-4 py-2 rounded-full text-xs font-medium bg-[#1D1D1F] hover:bg-black text-white transition-colors disabled:opacity-50 cursor-pointer"
                 >
-                  {deployingPreview ? "Deploying…" : "Deploy Vercel Preview"}
+                  {deployingPreview ? "Deploying…" : "Deploy Preview"}
                 </button>
               )}
               {run.files.length > 0 && (
@@ -505,17 +545,30 @@ export default function ProjectRunPage() {
             {PIPELINE_STAGES.map((stage, idx) => {
               const done = currentStageIdx > idx || run.status === "ACTIVE";
               const active = currentStageIdx === idx && run.status !== "ACTIVE";
-              return (
-                <div
+              const runnablePhase =
+                stage !== "AWAITING_APPROVAL" && stage !== "ACTIVE"
+                  ? (stage as ScorecardPhaseId)
+                  : null;
+              const canClick = Boolean(runnablePhase && !isBusy && !runningPhase && user?.role !== "viewer");
+              const baseCls = `px-2 py-1.5 rounded-xl text-center text-[10px] font-semibold uppercase tracking-wide border transition-colors ${
+                done
+                  ? "bg-emerald-50 text-emerald-700 border-emerald-200/80"
+                  : active
+                    ? "bg-blue-50 text-[#0071E3] border-blue-200/80"
+                    : "bg-[#FAFAFC] text-[#86868B] border-black/[0.05]"
+              }`;
+              return canClick && runnablePhase ? (
+                <button
                   key={stage}
-                  className={`px-2 py-1.5 rounded-xl text-center text-[10px] font-semibold uppercase tracking-wide border ${
-                    done
-                      ? "bg-emerald-50 text-emerald-700 border-emerald-200/80"
-                      : active
-                        ? "bg-blue-50 text-[#0071E3] border-blue-200/80"
-                        : "bg-[#FAFAFC] text-[#86868B] border-black/[0.05]"
-                  }`}
+                  type="button"
+                  title={`Continue from ${stage.toLowerCase()}`}
+                  onClick={() => handleRunPhase(runnablePhase, "continue", false)}
+                  className={`${baseCls} hover:border-[#0071E3] hover:text-[#0071E3] cursor-pointer`}
                 >
+                  {stage.replace("AWAITING_", "").replace("_", " ")}
+                </button>
+              ) : (
+                <div key={stage} className={baseCls}>
                   {stage.replace("AWAITING_", "").replace("_", " ")}
                 </div>
               );
@@ -528,11 +581,10 @@ export default function ProjectRunPage() {
           <section className="bg-white border-2 border-amber-300/80 rounded-3xl p-5 shadow-xs flex flex-wrap items-center justify-between gap-4">
             <div>
               <h2 className="text-sm font-semibold text-[#1D1D1F]">
-                Resume from Last Completed Wave ({run.status.replace(/_/g, " ")})
+                Resume Run ({run.status.replace(/_/g, " ")})
               </h2>
               <p className="text-xs text-[#6E6E73] mt-0.5">
-                Already-synthesized waves are preserved in PostgreSQL. Optionally raise the USD cap and
-                continue cleanly from the next incomplete wave.
+                Completed waves are saved. Continue from the last checkpoint or adjust the budget cap.
               </p>
             </div>
             <div className="flex items-center gap-2">
@@ -542,8 +594,8 @@ export default function ProjectRunPage() {
                 min="0"
                 value={resumeBudget}
                 onChange={(e) => setResumeBudget(e.target.value)}
-                placeholder={`New cap $ (cur: ${run.budgetUsd ?? 5})`}
-                className="w-40 bg-[#FAFAFC] border border-[#D2D2D7] rounded-full px-3.5 py-2 text-xs"
+                placeholder={`Cap $ (${run.budgetUsd ?? 5})`}
+                className="w-36 bg-[#FAFAFC] border border-[#D2D2D7] rounded-full px-3.5 py-2 text-xs"
               />
               <button
                 type="button"
@@ -551,7 +603,7 @@ export default function ProjectRunPage() {
                 onClick={handleResume}
                 className="px-5 py-2 rounded-full bg-[#0071E3] hover:bg-[#0077ED] text-white text-xs font-semibold disabled:opacity-50 cursor-pointer"
               >
-                {resuming ? "Resuming…" : "Resume from Checkpoint"}
+                {resuming ? "Resuming…" : "Resume"}
               </button>
             </div>
           </section>
@@ -563,11 +615,10 @@ export default function ProjectRunPage() {
             <div className="flex flex-wrap items-center justify-between gap-3">
               <div>
                 <h2 className="text-base font-semibold text-[#1D1D1F]">
-                  Architecture, OpenAPI &amp; DAG Approval Gate
+                  Review &amp; Approve Plan
                 </h2>
                 <p className="text-xs text-[#6E6E73] mt-0.5">
-                  Workflow is durably suspended at zero compute cost. Inspect Mermaid diagrams, explore
-                  OpenAPI endpoints, edit the DAG visually, or request AI spec revisions before approving.
+                  Inspect specs, diagrams, OpenAPI, or DAG waves before generating code.
                 </p>
               </div>
               <button
@@ -576,7 +627,7 @@ export default function ProjectRunPage() {
                 onClick={handleApprove}
                 className="px-6 py-2.5 rounded-full bg-[#0071E3] hover:bg-[#0077ED] text-white text-xs font-semibold shadow-xs transition-all disabled:opacity-50 cursor-pointer"
               >
-                {approving ? "Resuming Workflow…" : "Approve & Synthesize Code"}
+                {approving ? "Starting…" : "Approve & Generate"}
               </button>
             </div>
 
@@ -585,7 +636,7 @@ export default function ProjectRunPage() {
                 type="text"
                 value={specFeedback}
                 onChange={(e) => setSpecFeedback(e.target.value)}
-                placeholder="Request AI spec revision (e.g., 'Add idempotency key column to invoices and switch auth to OIDC')..."
+                placeholder="Request spec changes (e.g., 'Add idempotency key to invoices')…"
                 className="flex-1 bg-[#FAFAFC] border border-[#D2D2D7] rounded-full px-4 py-2 text-xs focus:outline-none focus:bg-white focus:border-[#0071E3]"
               />
               <button
@@ -607,10 +658,13 @@ export default function ProjectRunPage() {
             onOpenFile={(fp) => {
               setWorkspaceTab("files");
               setSelectedPath(fp);
-              setEditorMode("view");
+              setEditorMode(isPreviewableMarkup(fp) ? "preview" : "view");
             }}
             onRunVerify={user?.role !== "viewer" ? handleVerify : undefined}
+            onRunPhase={user?.role !== "viewer" ? handleRunPhase : undefined}
             verifying={verifying}
+            runningPhase={runningPhase}
+            isBusy={isBusy}
           />
         )}
 
@@ -618,10 +672,10 @@ export default function ProjectRunPage() {
         <section className="space-y-4">
           <div className="inline-flex flex-wrap bg-white p-1 rounded-2xl border border-black/[0.06] shadow-xs gap-1">
             {[
-              { id: "files", label: `Files & Diffs (${run.files.length})` },
-              { id: "diagrams", label: "Architecture Diagrams" },
-              { id: "openapi", label: "OpenAPI 3.1 Explorer" },
-              { id: "dag", label: `Visual DAG Editor (${run.contract?.waves.length || 0} waves)` },
+              { id: "files", label: `Files (${run.files.length})` },
+              { id: "diagrams", label: "Diagrams" },
+              { id: "openapi", label: "OpenAPI" },
+              { id: "dag", label: `DAG (${run.contract?.waves.length || 0} waves)` },
             ].map((t) => (
               <button
                 key={t.id}
@@ -689,7 +743,7 @@ export default function ProjectRunPage() {
                       type="button"
                       onClick={() => {
                         setSelectedPath(f.path);
-                        setEditorMode("view");
+                        setEditorMode(isPreviewableMarkup(f.path) ? "preview" : "view");
                       }}
                       className={`w-full text-left px-3 py-2 rounded-xl text-xs font-mono flex items-center justify-between gap-2 transition-colors cursor-pointer ${
                         selectedPath === f.path
@@ -711,29 +765,41 @@ export default function ProjectRunPage() {
                   </div>
                   {selectedPath && (
                     <div className="flex items-center gap-1.5">
-                      {(["view", "edit", "diffs"] as const).map((tab) => (
+                      {(isPreviewableMarkup(selectedPath)
+                        ? (["preview", "view", "edit", "diffs"] as const)
+                        : (["view", "edit", "diffs"] as const)
+                      ).map((tab) => (
                         <button
                           key={tab}
                           type="button"
                           disabled={tab === "edit" && user?.role === "viewer"}
                           onClick={() => setEditorMode(tab)}
-                          className={`px-3 py-1 rounded-full text-xs font-medium capitalize transition-colors cursor-pointer disabled:opacity-40 ${
+                          className={`px-3 py-1 rounded-full text-xs font-medium transition-colors cursor-pointer disabled:opacity-40 ${
                             editorMode === tab
                               ? "bg-[#1D1D1F] text-white"
                               : "bg-[#F5F5F7] text-[#6E6E73] hover:text-[#1D1D1F]"
                           }`}
                         >
-                          {tab === "diffs" ? `Diffs (${fileDiffs.length})` : tab}
+                          {tab === "diffs"
+                            ? `Diffs (${fileDiffs.length})`
+                            : tab === "view"
+                              ? "Source"
+                              : tab === "preview"
+                                ? "Preview"
+                                : "Edit"}
                         </button>
                       ))}
                     </div>
                   )}
                 </div>
 
-                {editorMode === "view" && (
-                  <pre className="text-xs font-mono leading-relaxed overflow-auto max-h-[520px] p-4 rounded-2xl bg-[#FAFAFC] border border-black/[0.05] text-[#1D1D1F] custom-scrollbar whitespace-pre-wrap">
-                    {fileContent || "Select a workspace file to inspect its generated source code."}
-                  </pre>
+                {editorMode === "preview" && selectedPath && isPreviewableMarkup(selectedPath) && (
+                  <MarkupPreview filePath={selectedPath} content={fileContent} />
+                )}
+
+                {(editorMode === "view" ||
+                  (editorMode === "preview" && (!selectedPath || !isPreviewableMarkup(selectedPath)))) && (
+                  <CodeViewer filePath={selectedPath} content={fileContent} />
                 )}
 
                 {editorMode === "edit" && (
@@ -773,21 +839,21 @@ export default function ProjectRunPage() {
           )}
         </section>
 
-        {/* Surgical Follow-Up Iterations & GitHub PR Delivery */}
+        {/* Follow-Up Iteration & GitHub PR */}
         <section className="grid grid-cols-1 lg:grid-cols-2 gap-5">
           <form
             onSubmit={handleIterate}
             className="bg-white border border-black/[0.06] rounded-3xl p-5 sm:p-6 shadow-[0_2px_16px_rgba(0,0,0,0.04)] space-y-3"
           >
-            <h2 className="text-sm font-semibold text-[#1D1D1F]">Surgical Follow-Up Iteration</h2>
+            <h2 className="text-sm font-semibold text-[#1D1D1F]">Follow-Up Iteration</h2>
             <p className="text-xs text-[#6E6E73]">
-              Add features, refactor endpoints, or harden logic without regenerating the whole project.
+              Request targeted edits without regenerating the whole project.
             </p>
             <textarea
               rows={3}
               value={iterateInstruction}
               onChange={(e) => setIterateInstruction(e.target.value)}
-              placeholder="e.g. Add cursor pagination to GET /v1/invoices and add a unit test covering invalid cursors..."
+              placeholder="e.g. Add cursor pagination to GET /v1/invoices with unit tests…"
               className="w-full bg-[#FAFAFC] border border-[#D2D2D7] rounded-2xl px-3.5 py-2.5 text-xs focus:outline-none focus:bg-white focus:border-[#0071E3]"
             />
             <div className="flex flex-wrap items-center justify-between gap-3">
@@ -797,24 +863,24 @@ export default function ProjectRunPage() {
                   checked={iteratePr}
                   onChange={(e) => setIteratePr(e.target.checked)}
                 />
-                Auto-push updated PR to GitHub
+                Auto-push PR
               </label>
               <button
                 type="submit"
                 disabled={iterating || isBusy || !iterateInstruction.trim() || user?.role === "viewer"}
                 className="px-5 py-2 rounded-full bg-[#0071E3] hover:bg-[#0077ED] text-white text-xs font-medium disabled:opacity-50 cursor-pointer"
               >
-                {iterating ? "Starting…" : "Apply Surgical Iteration"}
+                {iterating ? "Starting…" : "Apply Changes"}
               </button>
             </div>
           </form>
 
           <div className="bg-white border border-black/[0.06] rounded-3xl p-5 sm:p-6 shadow-[0_2px_16px_rgba(0,0,0,0.04)] space-y-3">
             <div className="flex flex-wrap items-center justify-between gap-2">
-              <h2 className="text-sm font-semibold text-[#1D1D1F]">GitHub Pull Request Delivery</h2>
+              <h2 className="text-sm font-semibold text-[#1D1D1F]">GitHub Pull Request</h2>
               {run.prApprovedBy ? (
                 <span className="px-2.5 py-0.5 rounded-full text-[10px] font-semibold bg-emerald-50 text-emerald-700 border border-emerald-200/80">
-                  Peer-Approved by {run.prApprovedBy}
+                  Approved by {run.prApprovedBy}
                 </span>
               ) : (
                 user?.role !== "viewer" && (
@@ -824,15 +890,13 @@ export default function ProjectRunPage() {
                     onClick={handlePeerApprovePr}
                     className="px-3 py-1 rounded-full text-[11px] font-medium bg-[#F5F5F7] hover:bg-[#E8E8ED] text-[#1D1D1F] cursor-pointer"
                   >
-                    {peerApproving ? "Approving…" : "Peer-Approve PR Release"}
+                    {peerApproving ? "Approving…" : "Peer-Approve"}
                   </button>
                 )
               )}
             </div>
             <p className="text-xs text-[#6E6E73]">
-              Commits atomically to <code className="font-mono">valkyrie/{run.projectId}</code> via
-              GitHub Git Data API. Mention <code className="font-mono">@valkyrie</code> in PR comments
-              for automated webhook updates.
+              Push to <code className="font-mono">valkyrie/{run.projectId}</code> and open a PR.
             </p>
             <div className="flex flex-col sm:flex-row gap-2">
               <input
@@ -848,7 +912,7 @@ export default function ProjectRunPage() {
                 onClick={handleCreatePr}
                 className="px-5 py-2 rounded-full bg-[#1D1D1F] hover:bg-black text-white text-xs font-medium disabled:opacity-50 cursor-pointer"
               >
-                {pushingPr ? "Pushing PR…" : "Push & Open PR"}
+                {pushingPr ? "Pushing…" : "Push & Open PR"}
               </button>
             </div>
             {isSafeHttpsUrl(run.prUrl) && (
@@ -858,7 +922,7 @@ export default function ProjectRunPage() {
                 rel="noopener noreferrer"
                 className="inline-block text-xs font-medium text-[#0071E3] hover:underline"
               >
-                Active Pull Request: {run.prUrl} →
+                Open Pull Request →
               </a>
             )}
           </div>
@@ -867,7 +931,7 @@ export default function ProjectRunPage() {
         {/* Agent Telemetry Log Stream */}
         <section className="bg-white border border-black/[0.06] rounded-3xl p-5 sm:p-6 shadow-[0_2px_16px_rgba(0,0,0,0.04)] space-y-3">
           <h2 className="text-sm font-semibold text-[#1D1D1F]">
-            Agent Execution Telemetry ({run.logs.length})
+            Execution Log ({run.logs.length})
           </h2>
           <div className="space-y-1.5 max-h-72 overflow-y-auto custom-scrollbar font-mono text-xs">
             {run.logs.map((log, i) => {

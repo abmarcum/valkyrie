@@ -94,9 +94,15 @@ export function compactMessageHistory(
   messages: AgentToolTurnMessage[],
   maxTotalChars: number = MAX_HISTORY_CHARS
 ): void {
-  // Never mutate earlier turns when preserved signed thinking blocks exist
-  // (Anthropic & Gemini thinking signatures require append-only history).
-  if (messages.some((m) => (m.rawAnthropicContent && m.rawAnthropicContent.length > 0) || (m.rawGeminiParts && m.rawGeminiParts.length > 0))) {
+  // Never mutate earlier turns when preserved signed thinking/reasoning items exist.
+  if (
+    messages.some(
+      (m) =>
+        (m.rawAnthropicContent && m.rawAnthropicContent.length > 0) ||
+        (m.rawOpenAiOutput && m.rawOpenAiOutput.length > 0) ||
+        (m.rawGeminiParts && m.rawGeminiParts.length > 0)
+    )
+  ) {
     return;
   }
 
@@ -309,6 +315,7 @@ export async function runDbAgentLoop(params: {
         text: response.text,
         toolCalls: response.toolCalls,
         rawAnthropicContent: response.rawAnthropicContent,
+        rawOpenAiOutput: response.rawOpenAiOutput,
         rawGeminiParts: response.rawGeminiParts,
       });
 
@@ -375,7 +382,7 @@ export async function runDbAgentLoop(params: {
     await appendRunLog(
       projectId,
       agentName,
-      `Tool-calling unavailable (${err instanceof Error ? err.message.slice(0, 100) : "error"}). Falling back to JSON surgical patch mode.`,
+      `Tool-calling unavailable (${err instanceof Error ? err.message.slice(0, 350) : "error"}). Falling back to JSON surgical patch mode.`,
       "warning"
     );
 

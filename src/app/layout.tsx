@@ -13,9 +13,8 @@ const geistMono = Geist_Mono({
 });
 
 export const metadata: Metadata = {
-  title: "Valkyrie — Enterprise Application Synthesis",
-  description:
-    "Autonomous multi-agent platform generating security-audited, production-ready enterprise applications from one-shot prompts or Enterprise Architecture specifications — running 100% natively on Vercel.",
+  title: "Valkyrie",
+  description: "Build audited, production-ready applications from a prompt or architecture spec.",
 };
 
 export default function RootLayout({
