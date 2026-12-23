@@ -42,9 +42,6 @@ export function AppHeader({
             <span className="font-semibold text-base tracking-[-0.02em] text-[#1D1D1F]">
               Valkyrie
             </span>
-            <span className="hidden sm:inline-block px-2 py-0.5 rounded-full text-[10px] font-semibold bg-[#F5F5F7] text-[#6E6E73] border border-black/[0.06]">
-              Vercel Native
-            </span>
           </Link>
 
           {user && (
@@ -67,7 +64,7 @@ export function AppHeader({
                     : "text-[#6E6E73] hover:text-[#1D1D1F] hover:bg-[#F5F5F7]"
                 }`}
               >
-                A/B Benchmarks
+                Benchmarks
               </Link>
               {user.role === "admin" && (
                 <Link
@@ -78,7 +75,7 @@ export function AppHeader({
                       : "text-[#6E6E73] hover:text-[#1D1D1F] hover:bg-[#F5F5F7]"
                   }`}
                 >
-                  Admin &amp; Vault
+                  Admin
                 </Link>
               )}
             </nav>

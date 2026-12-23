@@ -130,11 +130,10 @@ export default function BenchmarksPage() {
       <main className="max-w-7xl mx-auto px-5 sm:px-6 py-8 space-y-8">
         <div>
           <h1 className="text-2xl sm:text-3xl font-semibold tracking-[-0.03em]">
-            Model A/B Benchmarking Arena
+            Benchmarks
           </h1>
           <p className="text-sm text-[#6E6E73] mt-0.5">
-            Run identical prompts across two LLM providers/models in parallel and compare OWASP
-            security, Quality Gates, PRD traceability, tokens, and USD cost side-by-side.
+            Compare two models side-by-side on the same prompt.
           </p>
         </div>
 
@@ -243,7 +242,7 @@ export default function BenchmarksPage() {
             disabled={submitting || user?.role === "viewer"}
             className="px-6 py-3 rounded-full bg-[#0071E3] hover:bg-[#0077ED] text-white text-xs font-semibold disabled:opacity-50 cursor-pointer"
           >
-            {submitting ? "Launching A/B Workflows…" : "Launch Side-by-Side A/B Benchmark"}
+            {submitting ? "Starting…" : "Run Benchmark"}
           </button>
         </form>
 

@@ -30,62 +30,54 @@ export default function HomePage() {
         </div>
       </header>
 
-      <main className="flex-1 max-w-6xl mx-auto px-6 py-16 sm:py-24 flex flex-col items-center text-center">
-        <span className="px-3.5 py-1 rounded-full text-xs font-medium bg-white border border-black/[0.08] text-[#6E6E73] shadow-xs">
-          100% Vercel-Native • Workflow SDK • Fluid Compute • Optional Firecracker Sandbox
-        </span>
-
-        <h1 className="mt-6 text-4xl sm:text-6xl font-semibold tracking-[-0.04em] text-[#1D1D1F] max-w-4xl leading-[1.08]">
-          Enterprise applications from a single prompt or full architecture spec.
+      <main className="flex-1 max-w-5xl mx-auto px-6 py-20 sm:py-28 flex flex-col items-center text-center">
+        <h1 className="text-4xl sm:text-6xl font-semibold tracking-[-0.04em] text-[#1D1D1F] max-w-3xl leading-[1.08]">
+          Build enterprise apps from a prompt or architecture spec.
         </h1>
 
-        <p className="mt-6 text-base sm:text-lg text-[#6E6E73] max-w-2xl leading-relaxed">
-          Valkyrie plans PRDs, system contracts, and database schemas, pauses for human-in-the-loop
-          approval, synthesizes multi-language code in dependency-ordered DAG waves, audits for OWASP
-          risks, and delivers complete IaC + GitHub Pull Requests.
+        <p className="mt-5 text-base sm:text-lg text-[#6E6E73] max-w-xl leading-relaxed">
+          Plan specs, generate tested code across six languages, run security and quality checks,
+          and ship directly to GitHub.
         </p>
 
-        <div className="mt-9 flex flex-wrap items-center justify-center gap-3">
+        <div className="mt-8 flex flex-wrap items-center justify-center gap-3">
           <Link
             href="/dashboard"
             className="px-7 py-3.5 rounded-full bg-[#0071E3] hover:bg-[#0077ED] text-white text-sm font-medium shadow-sm transition-all"
           >
-            Launch Application Studio
+            Open Studio
           </Link>
           <Link
             href="/login"
             className="px-7 py-3.5 rounded-full bg-white hover:bg-[#FAFAFC] border border-black/[0.08] text-[#1D1D1F] text-sm font-medium transition-all"
           >
-            Sign In / Quick Start
+            Sign In
           </Link>
         </div>
 
         <div className="mt-20 grid grid-cols-1 md:grid-cols-3 gap-5 w-full text-left">
           <div className="bg-white rounded-3xl p-6 border border-black/[0.06] shadow-[0_2px_16px_rgba(0,0,0,0.04)]">
             <h2 className="text-base font-semibold tracking-[-0.02em]">
-              One-Shot or Enterprise Architecture
+              Prompt or Architecture
             </h2>
             <p className="mt-2 text-sm text-[#6E6E73] leading-relaxed">
-              Start from a plain-English prompt, load an Enterprise Blueprint, or upload PDF, OpenAPI,
-              Mermaid, and compliance specs with bounded contexts and SLA targets.
+              Start with a prompt, an architecture spec, or an existing GitHub repository.
             </p>
           </div>
           <div className="bg-white rounded-3xl p-6 border border-black/[0.06] shadow-[0_2px_16px_rgba(0,0,0,0.04)]">
             <h2 className="text-base font-semibold tracking-[-0.02em]">
-              Contract-First Durable Workflows
+              Review Before Code
             </h2>
             <p className="mt-2 text-sm text-[#6E6E73] leading-relaxed">
-              Powered by Vercel Workflow SDK: pause cost-free at spec review, generate TypeScript, Go,
-              Python, Java, C#, or C++ wave by wave, and iterate surgically with full diff history.
+              Inspect PRDs, OpenAPI contracts, and dependency waves before generating code.
             </p>
           </div>
           <div className="bg-white rounded-3xl p-6 border border-black/[0.06] shadow-[0_2px_16px_rgba(0,0,0,0.04)]">
             <h2 className="text-base font-semibold tracking-[-0.02em]">
-              OWASP Audited &amp; PR Ready
+              Audited &amp; Ready to Ship
             </h2>
             <p className="mt-2 text-sm text-[#6E6E73] leading-relaxed">
-              Deterministic OWASP static scanning, optional Vercel Sandbox build/test verification,
-              Docker/K8s/Terraform IaC, one-click ZIP export, and pure-API GitHub Pull Requests.
+              Automated security scans, quality gates, infrastructure files, and one-click PRs.
             </p>
           </div>
         </div>

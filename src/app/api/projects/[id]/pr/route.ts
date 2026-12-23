@@ -84,7 +84,7 @@ export async function POST(
     `- **OWASP Static Scan:** ${scorecard.security.status.toUpperCase()} (${scorecard.security.highCount} high, ${scorecard.security.mediumCount} medium)`,
     `- **Files Included:** ${files.length}`,
     "",
-    "_Delivered via GitHub Git Data API from Valkyrie (Vercel-Native)._",
+    "_Delivered via Valkyrie._",
   ].join("\n");
 
   const result = await pushFilesAndCreatePr({
