@@ -1299,30 +1299,58 @@ export async function runVerificationStep(projectId: string): Promise<{
     enabled: sandboxEnabled,
   });
 
-  if (sandboxRes.executed && (!sandboxRes.buildPassed || !sandboxRes.testsPassed) && sandboxRes.errors.length > 0) {
+  const qaPersona = buildPersonaSystemPrompt("qa_engineer", {
+    language: project.programmingLanguage,
+    override: overrides.get("qa_engineer"),
+    orgPlaybook,
+  });
+
+  // Allow up to 2 surgical repair passes (e.g., pass 1 fixes build/type errors, pass 2 fixes any remaining test failures)
+  const MAX_QA_REPAIR_PASSES = 2;
+  for (let pass = 1; pass <= MAX_QA_REPAIR_PASSES; pass++) {
+    if (!sandboxRes.executed || (sandboxRes.buildPassed && sandboxRes.testsPassed) || sandboxRes.errors.length === 0) {
+      break;
+    }
+    const budget = await checkProjectBudget(projectId);
+    if (!budget.allowed) {
+      await appendRunLog(projectId, "Budget Guard", budget.reason || "Budget cap reached during QA repair.", "warning");
+      break;
+    }
+
+    const errorText = sandboxRes.errors.join("\n\n");
     await appendRunLog(
       projectId,
       "QA Engineer",
-      `Sandbox verification failed (${sandboxRes.buildPassed ? "tests" : "build"}). Launching surgical repair loop...`,
+      `Sandbox verification failed (${sandboxRes.buildPassed ? "tests" : "build"}, pass ${pass}/${MAX_QA_REPAIR_PASSES}): ${errorText.slice(0, 450)}`,
       "warning"
     );
 
-    const qaPersona = buildPersonaSystemPrompt("qa_engineer", {
-      language: project.programmingLanguage,
-      override: overrides.get("qa_engineer"),
-      orgPlaybook,
-    });
+    // Pre-load files referenced in compiler/test error output so QA can edit on Turn 1 instead of spending turns calling read_file
+    const referencedFiles = files
+      .filter((f) => errorText.includes(f.path) || (f.path.includes("/") && errorText.includes(f.path.split("/").pop() || "")))
+      .slice(0, 4);
+    const preloadedQaContext = referencedFiles
+      .map((f) => {
+        const numbered = f.content
+          .split(/\r?\n/)
+          .slice(0, 350)
+          .map((line, idx) => `${idx + 1}: ${line}`)
+          .join("\n");
+        return `=== ${f.path} ===\n${numbered.slice(0, 12_000)}`;
+      })
+      .join("\n\n");
+
     await runDbAgentLoop({
       projectId,
       agentName: "QA Engineer",
       language: project.programmingLanguage,
       systemPrompt: qaPersona.systemPrompt,
-      initialPrompt: `The ${project.programmingLanguage} project failed automated verification in Vercel Sandbox.\n\nErrors:\n${sandboxRes.errors.join("\n\n")}\n\nLogs:\n${sandboxRes.logs.join("\n").slice(0, 4000)}\n\nUse list_files, read_file, and edit_file to fix the root cause without deleting legitimate tests.`,
+      initialPrompt: `The ${project.programmingLanguage} project failed automated verification in Sandbox (repair pass ${pass}/${MAX_QA_REPAIR_PASSES}).\n\nErrors:\n${errorText.slice(0, 6000)}\n\nLogs:\n${sandboxRes.logs.join("\n").slice(0, 3000)}${preloadedQaContext ? `\n\n## Pre-Loaded Error Files (with 1-based line numbers)\n${preloadedQaContext}` : ""}\n\nApply all required fixes via edit_file (or write_file for major rewrites) immediately without redundantly re-reading files already shown above. Do not delete legitimate tests.`,
       providerConfig: config,
       tier: qaPersona.tier,
       modelOverride: qaPersona.modelOverride,
       temperature: qaPersona.temperature,
-      maxTurns: 6,
+      maxTurns: 8,
     });
 
     files = await loadAllProjectFiles(projectId);
@@ -1333,12 +1361,21 @@ export async function runVerificationStep(projectId: string): Promise<{
     });
   }
 
+  const errorPreview =
+    sandboxRes.errors.length > 0 ? ` — ${sandboxRes.errors[0].replace(/\s+/g, " ").slice(0, 180)}` : "";
+
   const scorecard = buildVerificationScorecard(files, {
     language: project.programmingLanguage,
     buildStatus: !sandboxRes.executed ? "pending" : sandboxRes.buildPassed ? "pass" : "fail",
-    buildSummary: sandboxRes.buildSummary,
+    buildSummary:
+      sandboxRes.executed && !sandboxRes.buildPassed
+        ? `${sandboxRes.buildSummary}${errorPreview}`
+        : sandboxRes.buildSummary,
     testStatus: !sandboxRes.executed ? "pending" : sandboxRes.testsPassed ? "pass" : "fail",
-    testSummary: sandboxRes.testSummary,
+    testSummary:
+      sandboxRes.executed && sandboxRes.buildPassed && !sandboxRes.testsPassed
+        ? `${sandboxRes.testSummary}${errorPreview}`
+        : sandboxRes.testSummary,
   });
 
   await prisma.agentRun.update({

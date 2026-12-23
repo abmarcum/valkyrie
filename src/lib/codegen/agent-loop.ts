@@ -78,9 +78,9 @@ export const DB_WORKSPACE_TOOLS: ToolDefinition[] = [
   },
 ];
 
-const MAX_TOOL_RESULT_CHARS = 12_000;
+const MAX_TOOL_RESULT_CHARS = 24_000;
 const MAX_HISTORY_CHARS = 48_000;
-const MAX_READ_CHARS = 28_000;
+const MAX_READ_CHARS = 22_000;
 const READ_ONLY_TOOLS = new Set(["list_files", "read_file", "run_security_scan", "run_quality_gates"]);
 
 export function boundToolResultContent(content: string, maxChars: number = MAX_TOOL_RESULT_CHARS): string {
@@ -155,13 +155,13 @@ async function executeWorkspaceTool(
     if (!record) return { content: `Error: File '${filePath}' not found.`, isError: true };
     const lines = record.content.split(/\r?\n/);
     const start = Math.max(1, Number(input.startLine) || 1);
-    const end = Math.min(lines.length, Number(input.endLine) || Math.min(lines.length, start + 249));
+    const end = Math.min(lines.length, Number(input.endLine) || Math.min(lines.length, start + 399));
     let slice = lines
       .slice(start - 1, end)
       .map((line, idx) => `${start + idx}: ${line}`)
       .join("\n");
     if (slice.length > MAX_READ_CHARS) {
-      slice = slice.slice(0, MAX_READ_CHARS) + "\n...[truncated; use narrower startLine/endLine]";
+      slice = slice.slice(0, MAX_READ_CHARS) + "\n...[truncated; pass startLine/endLine to read remaining lines]";
     }
     return {
       content: `File: ${record.path} (lines ${start}-${end} of ${lines.length})\n${slice}`,
