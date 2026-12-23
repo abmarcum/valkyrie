@@ -35,6 +35,8 @@ export interface AgentToolTurnMessage {
   toolCalls?: ToolCallRequest[];
   /** Preserved verbatim Anthropic content blocks (including signed thinking blocks) for append-only tool turns. */
   rawAnthropicContent?: Array<Record<string, unknown>>;
+  /** Preserved verbatim OpenAI Responses API output items (including reasoning & function_call items). */
+  rawOpenAiOutput?: Array<Record<string, unknown>>;
   /** Preserved verbatim Gemini parts (including thought signatures) for multi-turn tool calls. */
   rawGeminiParts?: Array<Record<string, unknown>>;
   toolResults?: Array<{
@@ -49,6 +51,7 @@ export interface LlmResponse {
   text: string;
   toolCalls: ToolCallRequest[];
   rawAnthropicContent?: Array<Record<string, unknown>>;
+  rawOpenAiOutput?: Array<Record<string, unknown>>;
   rawGeminiParts?: Array<Record<string, unknown>>;
   inputTokens: number;
   outputTokens: number;
@@ -446,8 +449,133 @@ async function callSingleProvider(params: {
       activeModel.startsWith("gpt-6");
     const fullSystem = cacheablePrefix ? `${systemPrompt}\n\n${cacheablePrefix}` : systemPrompt;
 
+    // GPT-5 / GPT-6 / o-series reasoning models require the Responses API (/v1/responses)
+    // to combine built-in reasoning with function tool calls cleanly.
+    if (isModernReasoning) {
+      const inputItems: Array<Record<string, unknown>> = [];
+      for (const msg of messages) {
+        if (msg.role === "user") {
+          inputItems.push({ role: "user", content: msg.text || "" });
+        } else if (msg.role === "assistant") {
+          if (msg.rawOpenAiOutput && msg.rawOpenAiOutput.length > 0) {
+            inputItems.push(...msg.rawOpenAiOutput);
+          } else {
+            if (msg.text && msg.text.trim()) {
+              inputItems.push({ role: "assistant", content: msg.text });
+            }
+            for (const tc of msg.toolCalls || []) {
+              inputItems.push({
+                type: "function_call",
+                call_id: tc.id,
+                name: tc.name,
+                arguments: JSON.stringify(tc.input),
+              });
+            }
+          }
+        } else if (msg.role === "tool" && msg.toolResults) {
+          for (const tr of msg.toolResults) {
+            inputItems.push({
+              type: "function_call_output",
+              call_id: tr.toolCallId,
+              output: tr.content,
+            });
+          }
+        }
+      }
+
+      const body: Record<string, unknown> = {
+        model: activeModel,
+        instructions: fullSystem,
+        input: inputItems,
+        max_output_tokens: Math.max(maxTokens, 16384),
+      };
+      if (tools.length > 0) {
+        body.tools = tools.map((t) => ({
+          type: "function",
+          name: t.name,
+          description: t.description,
+          parameters: t.inputSchema,
+        }));
+        body.tool_choice = "auto";
+      }
+
+      const response = await fetchWithTransientRetry("https://api.openai.com/v1/responses", {
+        method: "POST",
+        headers: {
+          "Content-Type": "application/json",
+          Authorization: `Bearer ${apiKey}`,
+        },
+        signal: AbortSignal.timeout(DEFAULT_TIMEOUT_MS),
+        body: JSON.stringify(body),
+      });
+
+      if (!response.ok) {
+        const errText = await response.text();
+        throw new Error(`OpenAI Responses API error (${response.status}): ${errText.slice(0, 400)}`);
+      }
+
+      const data = (await response.json()) as {
+        status?: string;
+        output_text?: string;
+        output?: Array<Record<string, unknown>>;
+        usage?: {
+          input_tokens?: number;
+          output_tokens?: number;
+          input_tokens_details?: { cached_tokens?: number };
+        };
+      };
+
+      const outputItems = Array.isArray(data.output) ? data.output : [];
+      const extractedTextParts: string[] = [];
+      const toolCalls: ToolCallRequest[] = [];
+
+      for (const item of outputItems) {
+        if (item.type === "message" && Array.isArray(item.content)) {
+          for (const part of item.content as Array<Record<string, unknown>>) {
+            if (part.type === "output_text" && typeof part.text === "string") {
+              extractedTextParts.push(part.text);
+            }
+          }
+        } else if (item.type === "function_call" && typeof item.name === "string") {
+          let parsedArgs: Record<string, unknown>;
+          try {
+            parsedArgs =
+              typeof item.arguments === "string"
+                ? (JSON.parse(item.arguments) as Record<string, unknown>)
+                : ((item.arguments as Record<string, unknown>) || {});
+          } catch {
+            parsedArgs = {};
+          }
+          toolCalls.push({
+            id: String(item.call_id || item.id || `tc_${crypto.randomUUID()}`),
+            name: String(item.name),
+            input: parsedArgs,
+          });
+        }
+      }
+
+      const text =
+        extractedTextParts.length > 0
+          ? extractedTextParts.join("\n")
+          : typeof data.output_text === "string"
+            ? data.output_text
+            : "";
+
+      return {
+        text,
+        toolCalls,
+        rawOpenAiOutput: outputItems,
+        inputTokens: data.usage?.input_tokens || 0,
+        outputTokens: data.usage?.output_tokens || 0,
+        cacheReadTokens: data.usage?.input_tokens_details?.cached_tokens || 0,
+        providerUsed: "openai",
+        modelUsed: activeModel,
+        stopReason: data.status,
+      };
+    }
+
     const openaiMessages: Array<Record<string, unknown>> = [
-      { role: isModernReasoning ? "developer" : "system", content: fullSystem },
+      { role: "system", content: fullSystem },
     ];
     for (const msg of messages) {
       if (msg.role === "user") {
@@ -472,6 +600,8 @@ async function callSingleProvider(params: {
     const body: Record<string, unknown> = {
       model: activeModel,
       messages: openaiMessages,
+      temperature,
+      max_tokens: maxTokens,
     };
     if (tools.length > 0) {
       body.tools = tools.map((t) => ({
@@ -479,12 +609,6 @@ async function callSingleProvider(params: {
         function: { name: t.name, description: t.description, parameters: t.inputSchema },
       }));
       body.tool_choice = "auto";
-    }
-    if (isModernReasoning) {
-      body.max_completion_tokens = Math.max(maxTokens, 16384);
-    } else {
-      body.temperature = temperature;
-      body.max_tokens = maxTokens;
     }
 
     const response = await fetchWithTransientRetry("https://api.openai.com/v1/chat/completions", {
